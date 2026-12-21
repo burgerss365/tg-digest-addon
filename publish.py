@@ -48,28 +48,36 @@ def main() -> None:
         run("git", "remote", "add", "origin", url + ".git")
         print(f"  {url}")
 
-    run("git", "add", "-A")
-    if not run("git", "status", "--porcelain"):
-        print("✔ изменений нет — публиковать нечего")
-        return
-
-    # HA ставит обновление только при смене версии
-    remote_has_main = run("git", "ls-remote", "--heads", "origin", "main", check=False)
+    remote_has_main = bool(run("git", "ls-remote", "--heads", "origin", "main", check=False))
     if remote_has_main:
         run("git", "fetch", "-q", "origin", "main")
-        old = run("git", "show", "origin/main:tg_digest/config.yaml", check=False)
-        m = re.search(r'^version:\s*"?([\d.]+)"?', old, re.M)
-        if m and m.group(1) == version():
-            print(f"▶ версия {version()} уже опубликована — поднимаю до {bump(version())}")
-            run("git", "add", "-A")
+
+    run("git", "add", "-A")
+    if run("git", "status", "--porcelain"):
+        # HA ставит обновление только при смене версии
+        if remote_has_main:
+            old = run("git", "show", "origin/main:tg_digest/config.yaml", check=False)
+            m = re.search(r'^version:\s*"?([\d.]+)"?', old, re.M)
+            if m and m.group(1) == version():
+                print(f"▶ версия {version()} уже опубликована — поднимаю до {bump(version())}")
+                run("git", "add", "-A")
+        run("git", "commit", "-q", "-m", f"TG Digest {version()}")
+
+    if not run("git", "rev-parse", "--verify", "-q", "HEAD", check=False):
+        print("✔ изменений нет — публиковать нечего")
+        return
+    if remote_has_main:
+        if subprocess.run(["git", "merge-base", "--is-ancestor", "origin/main", "HEAD"], cwd=ROOT).returncode:
+            # на GitHub есть коммиты, которых нет здесь (например, README при создании репозитория)
+            print("▶ объединяю с тем, что уже лежит на GitHub (при конфликте остаётся локальная версия)")
+            run("git", "merge", "-q", "--no-edit", "--allow-unrelated-histories", "-X", "ours", "origin/main")
+        if run("git", "rev-parse", "HEAD") == run("git", "rev-parse", "origin/main"):
+            print("✔ изменений нет — публиковать нечего")
+            return
 
     v = version()
-    run("git", "commit", "-q", "-m", f"TG Digest {v}")
     print(f"▶ git push (версия {v})")
-    if remote_has_main:
-        run("git", "push", "origin", "main")
-    else:
-        run("git", "push", "-u", "origin", "main", "--force")
+    run("git", "push", "-u", "origin", "main")
     print(f"✔ опубликовано: TG Digest {v}. Home Assistant подхватит обновление сам "
           f"(или: Apps → App installieren → ⋮ → Nach Updates suchen).")
 
