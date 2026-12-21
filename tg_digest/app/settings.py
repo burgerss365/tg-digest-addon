@@ -1,0 +1,54 @@
+"""Настройки аддона: /data/options.json (заполняется Supervisor'ом) и часовой пояс."""
+import json
+import os
+from dataclasses import dataclass
+from zoneinfo import ZoneInfo
+
+DATA_DIR = os.environ.get("TG_DIGEST_DATA", "/data")
+OPTIONS_FILE = os.path.join(DATA_DIR, "options.json")
+
+
+@dataclass
+class Settings:
+    api_id: int = 0
+    api_hash: str = ""
+    bot_token: str = ""
+    channel_id: str = ""
+    ollama_url: str = "http://ollama:11434"
+    model: str = "qwen3:4b"
+    num_ctx: int = 16384
+    num_thread: int = 6
+    chunk_tokens: int = 6000
+    keep_alive: str = "2m"
+    daily_time: str = "10:00"
+    default_backfill_days: int = 30
+    retention_days: int = 120
+
+    @property
+    def tz(self) -> ZoneInfo:
+        # Supervisor передаёт аддонам часовой пояс HA через переменную TZ
+        try:
+            return ZoneInfo(os.environ.get("TZ") or "Europe/Berlin")
+        except Exception:
+            return ZoneInfo("Europe/Berlin")
+
+    @property
+    def tg_ready(self) -> bool:
+        return bool(self.api_id and self.api_hash)
+
+    @property
+    def bot_ready(self) -> bool:
+        return bool(self.bot_token and self.channel_id)
+
+
+def load_settings() -> Settings:
+    s = Settings()
+    try:
+        with open(OPTIONS_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return s
+    for key, value in raw.items():
+        if hasattr(s, key) and value not in (None, ""):
+            setattr(s, key, type(getattr(s, key))(value))
+    return s

@@ -1,0 +1,315 @@
+"""Веб-интерфейс (через Ingress HA) + планировщик."""
+import asyncio
+import contextvars
+import html
+import logging
+import re
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+
+import uvicorn
+from fastapi import FastAPI, Form, Request
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+
+from . import db
+from .digest import Digest
+from .llm import LLM
+from .settings import load_settings
+from .tg import Telegram
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("tg_digest")
+
+INGRESS_IP = "172.30.32.2"  # Supervisor: страница доступна только через Ingress HA
+BACKFILL_CHOICES = (1, 7, 14, 30, 60)
+
+settings = load_settings()
+tg = Telegram(settings)
+llm = LLM(settings)
+digest = Digest(settings, tg, llm)
+ui_state = {"login_step": "phone", "flash": "", "bench": None}
+bg_tasks: set[asyncio.Task] = set()
+ingress_prefix: contextvars.ContextVar[str] = contextvars.ContextVar("ingress_prefix", default="")
+
+
+def spawn(coro) -> None:
+    t = asyncio.create_task(coro)
+    bg_tasks.add(t)
+    t.add_done_callback(bg_tasks.discard)
+
+
+def next_run_time() -> datetime:
+    hh, mm = map(int, settings.daily_time.split(":"))
+    now = datetime.now(settings.tz)
+    run = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    return run if run > now else run + timedelta(days=1)
+
+
+async def scheduler() -> None:
+    # если NUC был выключен в момент запуска — догоняем сводку за вчера
+    await asyncio.sleep(30)
+    yesterday = (datetime.now(settings.tz).date() - timedelta(days=1)).isoformat()
+    hh, mm = map(int, settings.daily_time.split(":"))
+    passed = datetime.now(settings.tz).time() >= datetime.min.time().replace(hour=hh, minute=mm)
+    if tg.authorized and passed and db.kv_get("last_daily") not in (None, yesterday):
+        digest.event("Пропущенная сводка — запускаю сейчас")
+        await digest.run_daily()
+    while True:
+        nxt = next_run_time()
+        await asyncio.sleep(max(1, (nxt - datetime.now(settings.tz)).total_seconds()))
+        if tg.authorized:
+            await digest.run_pending_backfills()
+            await digest.run_daily()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    db.conn()
+    try:
+        await tg.connect()
+        if tg.authorized:
+            digest.event(f"Telegram: вход выполнен ({tg.me_name})")
+            spawn(digest.run_pending_backfills())
+    except Exception as e:  # noqa: BLE001
+        digest.event(f"Telegram: не удалось подключиться: {e}")
+    spawn(scheduler())
+    yield
+    if tg.client:
+        await tg.client.disconnect()
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def only_ingress(request: Request, call_next):
+    if request.client and request.client.host not in (INGRESS_IP, "127.0.0.1"):
+        return PlainTextResponse("Доступ только через Home Assistant", status_code=403)
+    # Ingress может передать путь с префиксом или с двойными слэшами — приводим к виду "/…"
+    prefix = request.headers.get("x-ingress-path", "").rstrip("/")
+    path = request.scope["path"]
+    if prefix and path.startswith(prefix):
+        path = path[len(prefix):]
+    path = re.sub(r"^/(api/hassio_ingress|app)/[^/]+", "", path)
+    path = "/" + re.sub(r"/+", "/", path).strip("/")
+    log.info("%s %s -> %s", request.method, request.scope["path"], path)
+    request.scope["path"] = path
+    request.scope["raw_path"] = path.encode()
+    ingress_prefix.set(prefix)
+    return await call_next(request)
+
+
+def back(msg: str = "") -> RedirectResponse:
+    ui_state["flash"] = msg
+    return RedirectResponse(f"{ingress_prefix.get()}/", status_code=303)
+
+
+# ---------- страницы ----------
+
+CSS = """
+body{font-family:system-ui,sans-serif;max-width:900px;margin:20px auto;padding:0 12px;color:#222}
+h1{font-size:22px} h2{font-size:17px;margin-top:28px;border-bottom:1px solid #ddd;padding-bottom:4px}
+.card{background:#f6f8fa;border-radius:8px;padding:12px 14px;margin:10px 0}
+.flash{background:#fff4d6;border-radius:8px;padding:10px 14px}
+table{border-collapse:collapse;width:100%} td,th{padding:6px;border-bottom:1px solid #eee;text-align:left;font-size:14px}
+button{background:#03a9f4;color:#fff;border:0;border-radius:6px;padding:7px 14px;cursor:pointer;margin:2px}
+button.gray{background:#888} input[type=text],input[type=password]{padding:6px;width:220px}
+.muted{color:#777;font-size:13px} pre{white-space:pre-wrap;font-size:12px;margin:0}
+"""
+
+
+def e(x) -> str:
+    return html.escape(str(x))
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    parts = [f"<!doctype html><html><head><meta charset='utf-8'><title>TG Digest</title>"
+             f"<base href='{e(ingress_prefix.get())}/'>"
+             f"<style>{CSS}</style></head><body><h1>📊 TG Digest</h1>"]
+    if ui_state["flash"]:
+        parts.append(f"<div class='flash'>{e(ui_state['flash'])}</div>")
+        ui_state["flash"] = ""
+
+    # статус
+    parts.append("<div class='card'>")
+    parts.append(f"<b>Состояние:</b> {e(digest.status)}<br>")
+    parts.append(f"<b>Модель:</b> {e(settings.model)} · контекст {settings.num_ctx} · потоков {settings.num_thread}<br>")
+    parts.append(f"<b>Следующая сводка:</b> {next_run_time():%d.%m.%Y %H:%M} "
+                 f"<span class='muted'>({e(settings.tz.key)})</span><br>")
+    parts.append(f"<b>Публикация:</b> {'бот → ' + e(settings.channel_id) if settings.bot_ready else '❌ не настроена (bot_token / channel_id)'}")
+    parts.append("</div>")
+
+    # вход в Telegram
+    parts.append("<h2>Telegram</h2>")
+    if not settings.tg_ready:
+        parts.append("<p>Укажи <code>api_id</code> и <code>api_hash</code> в конфигурации аддона "
+                     "(получить: my.telegram.org → API development tools) и перезапусти аддон.</p>")
+    elif tg.authorized:
+        parts.append(f"<p>✅ Вход выполнен: <b>{e(tg.me_name)}</b></p>")
+    else:
+        step = ui_state["login_step"]
+        if step == "phone":
+            parts.append("<form method='post' action='login/phone'>Номер телефона: "
+                         "<input type='text' name='phone' placeholder='+49…'> <button>Получить код</button></form>")
+        elif step == "code":
+            parts.append("<form method='post' action='login/code'>Код из Telegram: "
+                         "<input type='text' name='code' autocomplete='one-time-code'> <button>Войти</button></form>"
+                         "<p class='muted'>Код придёт в приложение Telegram.</p>")
+        elif step == "password":
+            parts.append("<form method='post' action='login/password'>Облачный пароль (2FA): "
+                         "<input type='password' name='password'> <button>Войти</button></form>")
+
+    # чаты
+    if tg.authorized:
+        chats = db.list_chats()
+        parts.append("<h2>Чаты</h2>")
+        parts.append("<form method='post' action='chats/refresh'><button class='gray'>Обновить список из Telegram</button></form>")
+        if chats:
+            opts = lambda cur: "".join(  # noqa: E731
+                f"<option value='{d}' {'selected' if d == cur else ''}>{d} дн.</option>" for d in BACKFILL_CHOICES)
+            parts.append("<form method='post' action='chats/save'><table>"
+                         "<tr><th>Сводка</th><th>Чат</th><th>Тип</th><th>Помечать прочитанным</th><th>Первая сводка</th></tr>")
+            for c in chats:
+                cid = c["id"]
+                if c["backfilled"]:
+                    first = "✅ готова"
+                elif c["selected"]:
+                    first = (f"<select name='days_{cid}'>{opts(c['backfill_days'] or settings.default_backfill_days)}"
+                             f"</select> ⏳")
+                else:
+                    first = f"<select name='days_{cid}'>{opts(settings.default_backfill_days)}</select>"
+                parts.append(
+                    f"<tr><td><input type='checkbox' name='sel_{cid}' {'checked' if c['selected'] else ''}></td>"
+                    f"<td>{e(c['title'])}</td><td class='muted'>{e(c['kind'])}</td>"
+                    f"<td><input type='checkbox' name='read_{cid}' {'checked' if c['mark_read'] else ''}></td>"
+                    f"<td>{first}</td></tr>")
+            parts.append("</table><button>Сохранить</button></form>")
+            parts.append("<p class='muted'>Новые отмеченные чаты сразу встают в очередь на первую сводку "
+                         "за выбранный период — по одному дню, от старого к вчерашнему, каждый день отдельным сообщением. "
+                         "Период у чата в очереди (⏳) можно поменять до окончания первой сводки. «Помечать прочитанным» срабатывает только после успешной "
+                         "публикации и только до последнего сообщения, вошедшего в сводку; упоминания (@) не снимаются.</p>")
+        else:
+            parts.append("<p>Список пуст — нажми «Обновить список из Telegram».</p>")
+
+    # действия
+    parts.append("<h2>Действия</h2><div>"
+                 "<form style='display:inline' method='post' action='run/daily'><button>Сводка за вчера сейчас</button></form>"
+                 "<form style='display:inline' method='post' action='run/bench'><button class='gray'>Тест скорости модели</button></form>"
+                 "<form style='display:inline' method='post' action='run/cancel'><button class='gray'>Остановить</button></form>"
+                 "</div>")
+    if ui_state["bench"]:
+        b = ui_state["bench"]
+        parts.append(f"<div class='card'>Тест {e(settings.model)}: чтение {b.get('prompt_tps')} ток/с, "
+                     f"генерация {b.get('output_tps')} ток/с, загрузка модели {b.get('load_s')} с, "
+                     f"всего {b.get('total_s')} с</div>")
+
+    parts.append("<h2>Журнал</h2><div class='card'><pre>" + e("\n".join(digest.events) or "пусто") + "</pre></div>")
+    parts.append("<p class='muted'>Обновить страницу, чтобы увидеть прогресс.</p></body></html>")
+    return "".join(parts)
+
+
+# ---------- вход ----------
+
+@app.post("/login/phone")
+async def login_phone(phone: str = Form(...)):
+    try:
+        await tg.send_code(phone.strip())
+        ui_state["login_step"] = "code"
+        return back("Код отправлен в Telegram")
+    except Exception as ex:  # noqa: BLE001
+        return back(f"Ошибка: {ex}")
+
+
+@app.post("/login/code")
+async def login_code(code: str = Form(...)):
+    try:
+        res = await tg.sign_in(code.strip())
+        if res == "password_needed":
+            ui_state["login_step"] = "password"
+            return back("Нужен облачный пароль")
+        await tg.refresh_dialogs()
+        return back("Вход выполнен, список чатов загружен")
+    except Exception as ex:  # noqa: BLE001
+        return back(f"Ошибка: {ex}")
+
+
+@app.post("/login/password")
+async def login_password(password: str = Form(...)):
+    try:
+        await tg.sign_in_password(password)
+        await tg.refresh_dialogs()
+        return back("Вход выполнен, список чатов загружен")
+    except Exception as ex:  # noqa: BLE001
+        return back(f"Ошибка: {ex}")
+
+
+# ---------- чаты ----------
+
+@app.post("/chats/refresh")
+async def chats_refresh():
+    try:
+        n = await tg.refresh_dialogs()
+        return back(f"Найдено групп и каналов: {n}")
+    except Exception as ex:  # noqa: BLE001
+        return back(f"Ошибка: {ex}")
+
+
+@app.post("/chats/save")
+async def chats_save(request: Request):
+    form = await request.form()
+    newly = 0
+    for c in db.list_chats():
+        cid = c["id"]
+        sel = int(f"sel_{cid}" in form)
+        read = int(f"read_{cid}" in form)
+        days = c["backfill_days"]
+        if sel and not c["backfilled"] and f"days_{cid}" in form:
+            days = int(form[f"days_{cid}"])
+            if not c["selected"]:
+                newly += 1
+        db.execute("UPDATE chats SET selected=?, mark_read=?, backfill_days=? WHERE id=?", (sel, read, days, cid))
+    if newly:
+        spawn(digest.run_pending_backfills())
+        return back(f"Сохранено. Первая сводка запущена для чатов: {newly}")
+    return back("Сохранено")
+
+
+# ---------- действия ----------
+
+@app.post("/run/daily")
+async def run_daily():
+    if digest.lock.locked():
+        return back("Уже идёт обработка — дождись окончания")
+    spawn(digest.run_daily())
+    return back("Сводка за вчера запущена")
+
+
+@app.post("/run/bench")
+async def run_bench():
+    if digest.lock.locked():
+        return back("Сейчас идёт обработка — тест после неё")
+
+    async def bench():
+        async with digest.lock:
+            digest.status = "тест модели"
+            try:
+                ui_state["bench"] = await llm.benchmark()
+                digest.event(f"Тест {settings.model}: {ui_state['bench']}")
+            except Exception as ex:  # noqa: BLE001
+                digest.event(f"Тест модели: Ollama недоступна или ошибка: {ex}")
+            finally:
+                digest.status = "ожидание"
+
+    spawn(bench())
+    return back("Тест запущен — обнови страницу через минуту")
+
+
+@app.post("/run/cancel")
+async def run_cancel():
+    digest.cancel_requested = True
+    return back("Остановка после текущего шага")
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8099, log_level="info")
