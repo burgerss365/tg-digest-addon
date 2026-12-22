@@ -266,16 +266,15 @@ MAP_SCHEMA = {
     "properties": {
         "topic": {"type": "string"},
         "gist": {"type": "string"},
-        "facts": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+        "facts": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
         "decisions": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
         "deadlines": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
-        "open_questions": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
         "links": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
         "importance": {"type": "integer", "minimum": 1, "maximum": 5},
         "category": {"type": "string", "enum": ["новость", "решение", "вопрос", "обсуждение", "полезное", "флуд"]},
         "source_msg_ids": {"type": "array", "items": {"type": "integer"}, "maxItems": 3},
     },
-    "required": ["topic", "gist", "facts", "decisions", "deadlines", "open_questions", "links",
+    "required": ["topic", "gist", "facts", "decisions", "deadlines", "links",
                  "importance", "category", "source_msg_ids"],
 }
 
@@ -303,7 +302,7 @@ def tidy_text(text: str) -> str:
 def merge_parts(parts: list[dict], t: Thread) -> dict:
     """Склеивает JSON частей одной ветки и проверяет ссылки на сообщения."""
     ids, texts = t.ids, " ".join(m.text for m in t.msgs)
-    res = {"topic": "", "gist": "", "facts": [], "decisions": [], "deadlines": [], "open_questions": [],
+    res = {"topic": "", "gist": "", "facts": [], "decisions": [], "deadlines": [],
            "links": [], "importance": 1, "category": "флуд", "source_msg_ids": []}
     order = ["флуд", "обсуждение", "вопрос", "полезное", "новость", "решение"]
     gists = []
@@ -311,7 +310,7 @@ def merge_parts(parts: list[dict], t: Thread) -> dict:
         res["topic"] = res["topic"] or tidy(p.get("topic", ""))
         if p.get("gist"):
             gists.append(tidy(p["gist"]))
-        for k in ("facts", "decisions", "deadlines", "open_questions"):
+        for k in ("facts", "decisions", "deadlines"):
             for x in p.get(k) or []:
                 x = tidy(x)
                 if x and x not in res[k]:
@@ -331,7 +330,8 @@ def merge_parts(parts: list[dict], t: Thread) -> dict:
             if isinstance(i, int) and i in ids and i not in res["source_msg_ids"]:
                 res["source_msg_ids"].append(i)
     res["gist"] = " ".join(g for g in gists[:2] if g) or (res["facts"][0] if res["facts"] else "")
-    res["empty"] = not res["gist"]  # модель не вернула описание (обрыв JSON) — тему не показываем
+    # пусто или слишком туманно (нет ни подробной сути, ни фактов) — тему не показываем
+    res["empty"] = not res["gist"] or (len(res["gist"]) < 60 and not res["facts"] and not res["decisions"])  # модель не вернула описание (обрыв JSON) — тему не показываем
     if not res["source_msg_ids"]:
         res["source_msg_ids"] = [t.root.id]
     res["topic"] = res["topic"] or t.snippet(50)
@@ -340,17 +340,26 @@ def merge_parts(parts: list[dict], t: Thread) -> dict:
     return res
 
 
+def _overlap(a: set, b: set) -> float:
+    return len(a & b) / min(len(a), len(b)) if a and b else 0.0
+
+
 def merge_same_topics(mapped: list[tuple[Thread, dict]]) -> list[tuple[Thread, dict]]:
     """Одна тема, разорванная на несколько веток (паузы, длинный день), — одна строка в дайджесте."""
     out: dict[str, tuple[Thread, dict]] = {}
     for t, j in mapped:
         k = re.sub(r"[^a-zа-яё0-9]+", " ", j["topic"].lower()).strip()
-        if k not in out:
+        stems = {w[:5] for w in k.split() if len(w) > 2}
+        same = next((k0 for k0 in out if _overlap(stems, {w[:5] for w in k0.split() if len(w) > 2}) >= 0.5), None)
+        if same is None:
             out[k] = (t, j)
             continue
+        k = same
         t0, j0 = out[k]
-        for f in ("facts", "decisions", "deadlines", "open_questions", "links"):
+        j0["gist"] = j0["gist"] if len(j0["gist"]) >= len(j["gist"]) else j["gist"]
+        for f in ("facts", "decisions", "deadlines", "links"):
             j0[f] += [x for x in j[f] if x not in j0[f]]
+        t0.msgs = sorted(t0.msgs + t.msgs, key=lambda m: (m.dt, m.id))  # для «подробнее» — вся переписка темы
         j0["importance"] = max(j0["importance"], j["importance"])
         if t.mandatory and not t0.mandatory:  # обязательная ветка задаёт ссылку и место в списке
             j0["source_msg_ids"] = j["source_msg_ids"] + j0["source_msg_ids"]
@@ -364,9 +373,24 @@ def rank(t: Thread, j: dict) -> tuple:
 
 SELECT_SCHEMA = {
     "type": "object",
-    "properties": {"keep": {"type": "array", "items": {"type": "integer"}, "maxItems": 15}},
-    "required": ["keep"],
+    "properties": {
+        "keep": {"type": "array", "items": {"type": "integer"}, "maxItems": 15},
+        "same": {"type": "array", "maxItems": 6,
+                 "items": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 4}},
+    },
+    "required": ["keep", "same"],
 }
+
+
+def absorb(t0: Thread, j0: dict, t: Thread, j: dict) -> None:
+    """Вливает тему (t, j) в (t0, j0): одна тема из нескольких веток."""
+    j0["gist"] = j0["gist"] if len(j0["gist"]) >= len(j["gist"]) else j["gist"]
+    for f in ("facts", "decisions", "deadlines", "links"):
+        j0[f] += [x for x in j[f] if x not in j0[f]]
+    j0["importance"] = max(j0["importance"], j["importance"])
+    t0.msgs = sorted(t0.msgs + t.msgs, key=lambda m: (m.dt, m.id))
+    t0.mandatory = t0.mandatory or t.mandatory
+    t0.score = max(t0.score, t.score)
 
 
 def useful(t: Thread, j: dict, keep: set[int]) -> bool:
@@ -421,8 +445,6 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
     important = pick_topics(mapped, keep)
     if not mentions and not important:
         lines += ["", "😴 Спокойный день: ничего важного по делу."]
-    elif tldr:
-        lines += ["", "🧭 <b>Главное</b>"] + [f"• {e(b)}" for b in tldr[:5]]
 
     if important:
         lines += ["", "🗂 <b>Темы</b>"]
@@ -435,13 +457,9 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
                 lines.append(f"   ✅ {e(d)}")
             for d in j["deadlines"][:2]:
                 lines.append(f"   📅 {e(d)}")
-            for f in j["facts"][:3]:
+            for f in j["facts"][:4]:
                 lines.append(f"   • {e(f)}")
-
-    questions = [(q, j["source_msg_ids"][0]) for t, j in important for q in j["open_questions"][:1]]
-    questions = list({q.lower().strip(" ?"): (q, i) for q, i in reversed(questions)}.values())[::-1]
-    if questions:
-        lines += ["", "❓ <b>Открытые вопросы</b>"] + [f"• {e(q)}{a(link(i))}" for q, i in questions[:5]]
+            lines.append(f"   <i>{t.size} сообщ., {plural(t.participants, 'участник', 'участника', 'участников')}</i>")
 
     links = [u for _, j in important for u in j["links"]]
     files = list({m.media: (m.media, m.id) for t, _ in important for m in reversed(t.msgs)
