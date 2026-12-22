@@ -480,3 +480,40 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
                 title = f'<a href="{e(deep[id(t)])}">{title}</a>'
             lines.append(f"• {title}{a(link(j['source_msg_ids'][0]))}")
     return "\n".join(lines)
+
+
+# ---------- 2б. быстрый предотбор до подробного разбора ----------
+
+def is_small(t: Thread, min_msgs: int) -> bool:
+    """Пара реплик или один человек без ссылок — не тема дня (кроме упоминаний и закрепов)."""
+    if t.mandatory:
+        return False
+    if any(URL_RE.search(m.text or "") for m in t.msgs):
+        return False
+    return t.size < min_msgs or t.participants < 2
+
+
+def preview(t: Thread, max_chars: int = 700) -> str:
+    """Короткий отрывок ветки для предотбора: начало + самые «отвечаемые» сообщения."""
+    def line(m: Msg, n: int) -> str:
+        body = (f"[{m.media}] " if m.media else "") + (m.text or "").replace("\n", " ")
+        return f"{m.author}: {body[:n]}"
+
+    first = t.msgs[0]
+    rest = sorted(t.msgs[1:], key=lambda m: (m.replies + m.reactions, len(m.text or "")), reverse=True)
+    out, used = [line(first, 220)], 0
+    for m in sorted(rest[:6], key=lambda m: (m.dt, m.id)):
+        s = line(m, 110)
+        if used + len(s) > max_chars:
+            break
+        out.append(s)
+        used += len(s)
+    return "\n".join(out)
+
+
+def join_threads(t0: Thread, t: Thread) -> None:
+    """Склейка двух веток про одно и то же ещё до разбора."""
+    t0.msgs = sorted(t0.msgs + t.msgs, key=lambda m: (m.dt, m.id))
+    t0.mandatory = t0.mandatory or t.mandatory
+    t0.score = max(t0.score, t.score)
+    t0.reasons = list(dict.fromkeys(t0.reasons + t.reasons))

@@ -25,6 +25,7 @@ class Settings:
     retention_days: int = 120
     max_topics: int = 20
     thread_gap_min: int = 25
+    min_topic_msgs: int = 5
     watchlist: str = ("дедлайн, срок, перенос, отмен, важно, внимание, срочно, собрание, встреча, "
                       "обновлени, прошивк, отзыв, акци, скидк, бесплатно")
 

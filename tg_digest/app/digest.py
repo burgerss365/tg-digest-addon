@@ -36,6 +36,10 @@ SYSTEM_MAP = """Ты извлекаешь факты из одной ветки 
   с конкретикой (цены, характеристики, опыт, адреса, настройки); 1 — приветствия, эмоции, болтовня;
 - шутки, мемы, ирония, приколы, оффтоп, «оцените фото» — это category «флуд» и importance 1,
   даже если у них много реакций;
+- в gist и facts НЕ пересказывай шутки, иронию, метафоры, подколки и эмоции — только суть по делу;
+- если в ветке перемешаны несколько не связанных вопросов, описывай один главный, остальное не упоминай;
+- не делай выводов, которых нет в сообщениях; если на вопрос не ответили — так и напиши: «ответа не было»;
+- непонятные сокращения и названия не расшифровывай наугад — пиши как в сообщениях;
 - не больше 3 фактов, коротко; номера сообщений в текст не вставляй;
 - source_msg_ids — номера (#…) 1–3 ключевых сообщений.
 Пометка [ТЕБЕ] — сообщение адресовано пользователю, [ЗАКРЕП] — закреплённое сообщение."""
@@ -48,7 +52,15 @@ SYSTEM_SELECT = """Ниже список тем за день из Telegram-гр
 например [[2,4]]. Если дублей нет — same: [].
 Верни строго JSON по схеме: keep — номера выбранных тем, same — группы дублей."""
 
-SYSTEM_TLDR = """Ниже темы дня из Telegram-группы. Составь 3–5 самых важных пунктов дня для читателя, по-русски, коротко,
+SYSTEM_PRE = """Ниже ветки обсуждений за день из Telegram-группы «{title}» — у каждой номер и короткий отрывок.
+Отбери номера веток ПО ДЕЛУ: новости, опыт эксплуатации, цены, покупка и продажа, технические вопросы и ответы,
+сервис, зарядка, правила и штрафы, сроки, решения, полезные советы. НЕ бери шутки, мемы, приколы, иронию,
+оффтоп, приветствия, «оцените фото», просьбы скинуть фото или видео, перепалки.
+Если по отрывку непонятно, но похоже на дело — бери: лишнее отсеется позже.
+Найди ДУБЛИ — разные номера про один и тот же предмет и одно обсуждение — и верни группами в same, например [[2,4]].
+Верни строго JSON по схеме: keep — номера веток по делу, same — группы дублей (или [])."""
+
+SYSTEM_TLDR ="""Ниже темы дня из Telegram-группы. Составь 3–5 самых важных пунктов дня для читателя, по-русски, коротко,
 каждый пункт — одно предложение с конкретикой (числа, даты, названия дословно). Только по делу: шутки и болтовню пропускай.
 Ничего не выдумывай. Строго JSON по схеме."""
 
@@ -90,6 +102,42 @@ class Digest:
         ths = pl.threads(msgs, self.s.thread_gap_min)
         pl.score(ths, self.s.watch_words)
         detailed, also = pl.select(ths, self.s.max_topics)
+        n_selected = len(detailed)
+
+        # предотбор: мелочь отсекаем сразу, остальное — один быстрый проход по коротким отрывкам,
+        # чтобы подробно (и медленно) разбирать только ветки по делу
+        detailed = [t for t in detailed if not pl.is_small(t, self.s.min_topic_msgs)]
+        n_small = n_selected - len(detailed)
+        n_pre_dups = 0
+        if len(detailed) > 3:
+            self._check_cancel()
+            self.status = f"«{src['title']}» {day:%d.%m}: предотбор {len(detailed)} веток"
+            listing = "\n\n".join(f"{n}. ({t.size} сообщ., {t.participants} участн.)\n{pl.preview(t)}"
+                                  for n, t in enumerate(detailed, 1))
+            try:
+                res = await self.llm.chat_json(SYSTEM_PRE.replace("{title}", src["title"]), listing,
+                                               pl.SELECT_SCHEMA, 200)
+            except Exception as e:  # предотбор — только ускорение; при сбое разбираем всё
+                log.warning("предотбор не удался: %s", e)
+                res = {}
+            nums = {n for n in (res.get("keep") or []) if isinstance(n, int) and 1 <= n <= len(detailed)}
+            if nums:
+                gone = set()
+                for group in res.get("same") or []:
+                    idx = [n for n in group if isinstance(n, int) and 1 <= n <= len(detailed) and n not in gone]
+                    if len(idx) < 2:
+                        continue
+                    base = detailed[idx[0] - 1]
+                    for n in idx[1:]:
+                        pl.join_threads(base, detailed[n - 1])
+                        if n in nums:
+                            nums.add(idx[0])
+                        gone.add(n)
+                n_pre_dups = len(gone)
+                detailed = [t for n, t in enumerate(detailed, 1)
+                            if n not in gone and (n in nums or t.mandatory)]
+            log.info("предотбор: выбрано %s из %s, склеено %s, мелких %s",
+                     len(detailed), n_selected - n_small, n_pre_dups, n_small)
 
         mapped, parts_total = [], 0
         for i, t in enumerate(detailed, 1):
@@ -132,7 +180,13 @@ class Digest:
             if gone:
                 gone_ids = {id(cands[n - 1][0]) for n in gone}
                 mapped = [(t, j) for t, j in mapped if id(t) not in gone_ids]
-            log.info("отбор по делу: %s из %s, склеено дублей: %s", len(keep), len(cands), len(gone))
+            # мелочь (пара реплик, один-два человека) — не тема дня, если там нет ссылки
+            small = {id(t) for t, j in mapped if not t.mandatory and not j.get("links")
+                     and (t.size < self.s.min_topic_msgs or t.participants < 2)}
+            dropped = len(keep & small)
+            keep -= small
+            log.info("отбор по делу: %s из %s, склеено дублей: %s, отброшено мелких: %s",
+                     len(keep), len(cands), len(gone), dropped)
 
         tldr: list[str] = []  # раздел «Главное» убран по просьбе пользователя
 
@@ -146,7 +200,7 @@ class Digest:
                     deep[id(t)] = f"https://t.me/{self.bot_username}?start=t{tid}"
 
         text = pl.render(src, datetime.combine(day, time(0)), len(rows), ths, mapped, tldr, deep, keep)
-        stats = dict(raw=len(rows), clean=len(msgs), threads=len(ths), llm=len(detailed), parts=parts_total,
+        stats = dict(raw=len(rows), clean=len(msgs), threads=len(ths), pre=n_selected, llm=len(detailed), parts=parts_total,
                      kept=len(keep),
                      minutes=round((clock.monotonic() - t0) / 60, 1))
         return text, max_id, stats
@@ -175,11 +229,28 @@ class Digest:
             parts.append(cur)
         async with httpx.AsyncClient(timeout=30) as client:
             for part in parts:
-                r = await client.post(
-                    f"https://api.telegram.org/bot{self.s.bot_token}/sendMessage",
-                    json={"chat_id": self.s.channel_id, "text": part.strip(), "parse_mode": "HTML",
-                          "link_preview_options": {"is_disabled": True}},
-                )
+                body = {"chat_id": self.s.channel_id, "text": part.strip(), "parse_mode": "HTML",
+                        "link_preview_options": {"is_disabled": True}}
+                for attempt in range(6):  # Wi-Fi/сеть иногда рвётся — повторяем только эту часть
+                    try:
+                        r = await client.post(
+                            f"https://api.telegram.org/bot{self.s.bot_token}/sendMessage", json=body)
+                    except httpx.TransportError as e:
+                        if attempt == 5:
+                            raise RuntimeError(f"нет связи с Telegram: {type(e).__name__}") from None
+                        log.warning("Telegram недоступен (%s), повтор через %s с", type(e).__name__, 10 * (attempt + 1))
+                        await asyncio.sleep(10 * (attempt + 1))
+                        continue
+                    if r.status_code == 429 or r.status_code >= 500:
+                        wait = 10 * (attempt + 1)
+                        try:
+                            wait = max(wait, int(r.json().get("parameters", {}).get("retry_after", 0)) + 1)
+                        except Exception:
+                            pass
+                        if attempt < 5:
+                            await asyncio.sleep(wait)
+                            continue
+                    break
                 if r.status_code != 200:
                     raise RuntimeError(f"бот не смог отправить сообщение: {r.text[:200]}")
                 await asyncio.sleep(1)
@@ -196,7 +267,7 @@ class Digest:
         if src["mark_read"] and max_id:
             await self.tg.mark_read(src["chat_id"], max_id, src["topic_id"])
         self.event(f"«{src['title']}» {day:%d.%m}: отправлено · сообщ. {st['raw']} → после фильтра {st['clean']} "
-                   f"→ веток {st['threads']} → в модель {st['llm']} ({st['parts']} запр.) → по делу {st['kept']} · {st['minutes']} мин")
+                   f"→ веток {st['threads']} → подробно {st['llm']} из {st.get('pre', st['llm'])} ({st['parts']} запр.) → по делу {st['kept']} · {st['minutes']} мин")
         return True
 
     async def _fetch_chats(self, sources, start: datetime, end: datetime) -> None:

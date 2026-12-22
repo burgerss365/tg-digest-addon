@@ -1,4 +1,5 @@
 """Клиент Ollama: один запрос за раз, без thinking, явный контекст, выгрузка модели после работы."""
+import asyncio
 import json
 import logging
 import re
@@ -38,7 +39,15 @@ class LLM:
             payload["format"] = fmt  # структурированный ответ строго по JSON-схеме
         t0 = time.monotonic()
         async with httpx.AsyncClient(timeout=httpx.Timeout(3600, connect=15)) as client:
-            r = await client.post(f"{self.s.ollama_url.rstrip('/')}/api/chat", json=payload)
+            for attempt in range(4):  # Ollama мог перезапускаться — несколько попыток
+                try:
+                    r = await client.post(f"{self.s.ollama_url.rstrip('/')}/api/chat", json=payload)
+                    break
+                except (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError) as e:
+                    if attempt == 3:
+                        raise RuntimeError(f"нет связи с Ollama: {type(e).__name__}") from None
+                    log.warning("Ollama недоступна (%s), повтор через %s с", type(e).__name__, 15 * (attempt + 1))
+                    await asyncio.sleep(15 * (attempt + 1))
             if r.status_code == 400 and "think" in r.text:
                 # старые версии Ollama не знают параметр think
                 payload.pop("think")
