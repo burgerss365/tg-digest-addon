@@ -37,6 +37,11 @@ SYSTEM_MAP = """Ты извлекаешь факты из одной ветки 
 - source_msg_ids — номера (#…) 1–3 ключевых сообщений.
 Пометка [ТЕБЕ] — сообщение адресовано пользователю, [ЗАКРЕП] — закреплённое сообщение."""
 
+SYSTEM_SELECT = """Ниже список тем за день из Telegram-группы «{title}». Выбери номера тем ПО ДЕЛУ: новости, опыт
+эксплуатации, цены, покупка и продажа, технические вопросы и ответы, сервис, сроки, решения, полезные советы.
+НЕ выбирай шутки, мемы, приколы, иронию, оффтоп, приветствия, «оцените фото», перепалки.
+Верни строго JSON по схеме: keep — номера выбранных тем."""
+
 SYSTEM_TLDR = """Ниже темы дня из Telegram-группы. Составь 3–5 самых важных пунктов дня для читателя, по-русски, коротко,
 каждый пункт — одно предложение с конкретикой (числа, даты, названия дословно). Только по делу: шутки и болтовню пропускай.
 Ничего не выдумывай. Строго JSON по схеме."""
@@ -92,8 +97,22 @@ class Digest:
             mapped.append((t, pl.merge_parts([p for p in parts if p], t)))
         mapped = pl.merge_same_topics(mapped)
 
+        # одна сравнительная проверка «по делу или шутка» по всему списку тем дня
+        cands = [(t, j) for t, j in mapped if not j.get("empty")]
+        keep: set[int] = set()
+        if cands:
+            self._check_cancel()
+            self.status = f"«{src['title']}» {day:%d.%m}: отбор тем по делу"
+            listing = "\n".join(f"{n}. {j['topic']} — {j['gist']}" for n, (_, j) in enumerate(cands, 1))
+            res = await self.llm.chat_json(SYSTEM_SELECT.replace("{title}", src["title"]), listing,
+                                           pl.SELECT_SCHEMA, 120)
+            for n in res.get("keep", []):
+                if isinstance(n, int) and 1 <= n <= len(cands):
+                    keep.add(id(cands[n - 1][0]))
+            log.info("отбор по делу: %s из %s", len(keep), len(cands))
+
         tldr: list[str] = []
-        top = pl.pick_topics(mapped, 10)
+        top = pl.pick_topics(mapped, keep, 10)
         if len(top) >= 3:
             self._check_cancel()
             self.status = f"«{src['title']}» {day:%d.%m}: главное за день"
@@ -107,14 +126,15 @@ class Digest:
         # темы по делу сохраняем: по ссылке из заголовка бот пришлёт подробности и ответит на вопросы
         deep = {}
         for t, j in mapped:
-            if pl.useful(t, j):
+            if pl.useful(t, j, keep):
                 tid = db.save_topic(src["key"], src["chat_id"], day.isoformat(), j["topic"], j["gist"],
                                     sorted(t.ids))
                 if self.bot_username:
                     deep[id(t)] = f"https://t.me/{self.bot_username}?start=t{tid}"
 
-        text = pl.render(src, datetime.combine(day, time(0)), len(rows), ths, mapped, tldr, deep)
+        text = pl.render(src, datetime.combine(day, time(0)), len(rows), ths, mapped, tldr, deep, keep)
         stats = dict(raw=len(rows), clean=len(msgs), threads=len(ths), llm=len(detailed), parts=parts_total,
+                     kept=len(keep),
                      minutes=round((clock.monotonic() - t0) / 60, 1))
         return text, max_id, stats
 
@@ -163,7 +183,7 @@ class Digest:
         if src["mark_read"] and max_id:
             await self.tg.mark_read(src["chat_id"], max_id, src["topic_id"])
         self.event(f"«{src['title']}» {day:%d.%m}: отправлено · сообщ. {st['raw']} → после фильтра {st['clean']} "
-                   f"→ веток {st['threads']} → в модель {st['llm']} ({st['parts']} запр.) · {st['minutes']} мин")
+                   f"→ веток {st['threads']} → в модель {st['llm']} ({st['parts']} запр.) → по делу {st['kept']} · {st['minutes']} мин")
         return True
 
     async def _fetch_chats(self, sources, start: datetime, end: datetime) -> None:

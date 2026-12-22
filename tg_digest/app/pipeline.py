@@ -330,7 +330,7 @@ def merge_parts(parts: list[dict], t: Thread) -> dict:
         for i in p.get("source_msg_ids") or []:
             if isinstance(i, int) and i in ids and i not in res["source_msg_ids"]:
                 res["source_msg_ids"].append(i)
-    res["gist"] = " ".join(g for g in gists[:2] if g)
+    res["gist"] = " ".join(g for g in gists[:2] if g) or (res["facts"][0] if res["facts"] else "")
     res["empty"] = not res["gist"]  # модель не вернула описание (обрыв JSON) — тему не показываем
     if not res["source_msg_ids"]:
         res["source_msg_ids"] = [t.root.id]
@@ -362,21 +362,23 @@ def rank(t: Thread, j: dict) -> tuple:
     return (-int(t.mandatory), -j["importance"], -t.score)
 
 
-def useful(t: Thread, j: dict) -> bool:
-    """По делу: обязательное (упоминание, закреп) или содержательное по оценке модели. Шутки и флуд — нет."""
+SELECT_SCHEMA = {
+    "type": "object",
+    "properties": {"keep": {"type": "array", "items": {"type": "integer"}, "maxItems": 15}},
+    "required": ["keep"],
+}
+
+
+def useful(t: Thread, j: dict, keep: set[int]) -> bool:
+    """По делу: обязательное (упоминание, закреп) или выбранное моделью при сравнении тем дня.
+    Пометкам «флуд» по отдельной ветке не верим — маленькая модель ставит их и содержательным веткам."""
     if j.get("empty"):
         return t.mandatory
-    if t.mandatory:
-        return True
-    if j["category"] == "флуд" or j["importance"] <= 1:
-        return False
-    return j["importance"] >= 3 or bool(j["facts"] or j["decisions"] or j["deadlines"])
+    return t.mandatory or id(t) in keep
 
 
-def pick_topics(mapped: list[tuple[Thread, dict]], limit: int = 8) -> list[tuple[Thread, dict]]:
-    """Темы для раздела «Темы»: только по делу, по важности."""
-    keep = [(t, j) for t, j in mapped if useful(t, j) and (t.mandatory or j["importance"] >= 3)]
-    return sorted(keep, key=lambda x: rank(*x))[:limit]
+def pick_topics(mapped: list[tuple[Thread, dict]], keep: set[int], limit: int = 8) -> list[tuple[Thread, dict]]:
+    return sorted((x for x in mapped if useful(*x, keep)), key=lambda x: rank(*x))[:limit]
 
 
 # ---------- 5. сборка дайджеста ----------
@@ -403,9 +405,9 @@ def e(x) -> str:
 
 
 def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: list[tuple[Thread, dict]],
-           tldr: list[str], deep: dict[int, str] | None = None) -> str:
+           tldr: list[str], deep: dict[int, str] | None = None, keep: set[int] | None = None) -> str:
     """deep: id(ветки) → ссылка на бота «подробнее по теме» (заголовок темы кликабельный)."""
-    deep = deep or {}
+    deep, keep = deep or {}, keep or set()
     link = lambda i: msg_link(source, i)  # noqa: E731
     lines = [f"📌 <b>{e(source['title'])}</b> · {day:%d.%m} · {raw_count} сообщ. → "
              f"{plural(len(ths), 'ветка', 'ветки', 'веток')}"]
@@ -416,7 +418,7 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
         lines += [f"• {e(m.author)}: «{e(short(m.text or '[' + (m.media or '') + ']', 160))}»{a(link(m.id))}"
                   for m in mentions[:10]]
 
-    important = pick_topics(mapped)
+    important = pick_topics(mapped, keep)
     if not mentions and not important:
         lines += ["", "😴 Спокойный день: ничего важного по делу."]
     elif tldr:
@@ -451,7 +453,7 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
 
     # одной строкой — только содержательное, что не вошло в «Темы»; шутки и флуд не показываем
     shown = {id(t) for t, _ in important}
-    extra = [(t, j) for t, j in sorted(mapped, key=lambda x: rank(*x)) if id(t) not in shown and useful(t, j)]
+    extra = [(t, j) for t, j in sorted(mapped, key=lambda x: rank(*x)) if id(t) not in shown and useful(t, j, keep)]
     if extra:
         lines += ["", "💬 <b>Также по делу</b>"]
         for t, j in extra[:10]:

@@ -20,6 +20,9 @@ from .tg import Telegram
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("tg_digest")
+# httpx пишет в лог полный адрес запроса — с токеном бота. Скрываем.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 INGRESS_IP = "172.30.32.2"  # Supervisor: страница доступна только через Ingress HA
 BACKFILL_CHOICES = (1, 7, 14, 30, 60)
