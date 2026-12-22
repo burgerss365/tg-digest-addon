@@ -227,6 +227,24 @@ class Digest:
             finally:
                 self.status = "ожидание"
 
+    async def run_day(self, key: str, day: date) -> None:
+        """Дайджест одного источника за выбранный день (пересчёт): скачать день и опубликовать."""
+        async with self.lock:
+            self.cancel_requested = False
+            src = db.get_source(key)
+            try:
+                self.status = f"скачиваю «{src['title']}» за {day:%d.%m}"
+                await self.tg.fetch(src["chat_id"], self.local_midnight(day), self.local_midnight(day + timedelta(days=1)))
+                if not await self._publish(src, day, "пересчёт"):
+                    self.event(f"«{src['title']}» {day:%d.%m}: сообщений нет")
+            except asyncio.CancelledError:
+                self.event(f"«{src['title']}» {day:%d.%m}: остановлено")
+            except Exception as ex:  # noqa: BLE001
+                self.event(f"«{src['title']}» {day:%d.%m}: ошибка: {ex}")
+                log.exception("run_day failed")
+            finally:
+                self.status = "ожидание"
+
     async def run_pending_backfills(self) -> None:
         self.cancel_requested = False
         for src in db.selected_sources():

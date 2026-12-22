@@ -1,5 +1,5 @@
 name: TG Digest
-version: "0.2.0"
+version: "0.2.1"
 slug: tg_digest
 description: Ежедневные дайджесты Telegram-групп и тем через локальную модель Ollama
 url: "https://github.com/burgerss365/tg-digest-addon"

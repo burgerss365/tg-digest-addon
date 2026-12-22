@@ -5,7 +5,7 @@ import html
 import logging
 import re
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import uvicorn
 from fastapi import FastAPI, Form, Request
@@ -208,6 +208,14 @@ async def index():
                  "<form style='display:inline' method='post' action='run/bench'><button class='gray'>Тест скорости модели</button></form>"
                  "<form style='display:inline' method='post' action='run/cancel'><button class='gray'>Остановить</button></form>"
                  "</div>")
+    picked = [c for c in db.list_sources() if c["selected"]] if tg.authorized else []
+    if picked:
+        yesterday = (datetime.now(settings.tz).date() - timedelta(days=1)).isoformat()
+        options = "".join(f"<option value='{e(c['key'])}'>{e(c['title'])}</option>" for c in picked)
+        parts.append("<form method='post' action='run/day' style='margin-top:8px'>Дайджест за день: "
+                     f"<select name='key'>{options}</select> "
+                     f"<input type='date' name='day' value='{yesterday}' max='{yesterday}'> "
+                     "<button class='gray'>Сделать и отправить</button></form>")
     if ui_state["bench"]:
         b = ui_state["bench"]
         parts.append(f"<div class='card'>Тест {e(settings.model)}: чтение {b.get('prompt_tps')} ток/с, "
@@ -344,6 +352,18 @@ async def run_bench():
 
     spawn(bench())
     return back("Тест запущен — обнови страницу через минуту")
+
+
+@app.post("/run/day")
+async def run_day(key: str = Form(...), day: str = Form(...)):
+    if digest.lock.locked():
+        return back("Сейчас идёт обработка — нажми «Остановить», дождись остановки и повтори")
+    try:
+        d = date.fromisoformat(day)
+    except ValueError:
+        return back("Неверная дата")
+    spawn(digest.run_day(key, d))
+    return back(f"Дайджест за {d:%d.%m.%Y} запущен — обнови страницу через несколько минут")
 
 
 @app.post("/run/cancel")
