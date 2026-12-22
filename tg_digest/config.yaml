@@ -1,7 +1,7 @@
 name: TG Digest
-version: "0.1.3"
+version: "0.2.0"
 slug: tg_digest
-description: Ежедневные сводки по Telegram-группам через локальную модель Ollama
+description: Ежедневные дайджесты Telegram-групп и тем через локальную модель Ollama
 url: "https://github.com/burgerss365/tg-digest-addon"
 arch:
   - amd64
@@ -17,7 +17,7 @@ options:
   api_hash: ""
   bot_token: ""
   channel_id: ""
-  ollama_url: "http://ollama:11434"
+  ollama_url: "http://172.30.32.1:11434"
   model: "qwen3:4b-instruct-2507-q4_K_M"
   num_ctx: 16384
   num_thread: 6
@@ -26,6 +26,9 @@ options:
   daily_time: "10:00"
   default_backfill_days: "30"
   retention_days: 120
+  max_topics: 20
+  thread_gap_min: 25
+  watchlist: "дедлайн, срок, перенос, отмен, важно, внимание, срочно, собрание, встреча, обновлени, прошивк, отзыв, акци, скидк, бесплатно"
 schema:
   api_id: int
   api_hash: password
@@ -40,3 +43,6 @@ schema:
   daily_time: match(^([01]\d|2[0-3]):[0-5]\d$)
   default_backfill_days: list(1|7|14|30|60)
   retention_days: int(7,3650)
+  max_topics: int(3,60)?
+  thread_gap_min: int(5,180)?
+  watchlist: str?

@@ -1,0 +1,416 @@
+"""Обработка дня без модели: фильтр шума → ветки → скоринг → отбор; сборка текста дайджеста."""
+import html
+import math
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+
+MAX_MSG_CHARS = 1000
+
+ACK_RE = re.compile(
+    r"^(\+\d*|\++|ок(ей)?|ok(ay)?|да|нет|не|ага|угу|ясно|понял[а]?|понятно|хорошо|ладно|спасибо|спс|пасиб[о]?|"
+    r"благодарю|thx|thanks|ty|норм|класс|супер|круто|согласен|согласна|точно|\?+|!+)[\s!.)(,]*$",
+    re.I,
+)
+WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]")
+URL_RE = re.compile(r"https?://[^\s<>()\"']+")
+DATE_RE = re.compile(
+    r"\b(\d{1,2}[./]\d{1,2}([./]\d{2,4})?|\d{1,2}\s+(янв|фев|мар|апр|ма[йя]|июн|июл|авг|сен|окт|ноя|дек)\w*|"
+    r"сегодня|завтра|послезавтра|понедельник|вторник|сред[ау]|четверг|пятниц[ау]|суббот[ау]|воскресенье)\b",
+    re.I,
+)
+AMOUNT_RE = re.compile(r"\d[\d\s.,]*\s?(руб|р\.|byn|бел|€|eur|евро|\$|usd|долл|тыс|k\b|к\b|млн|%)", re.I)
+SKIP_MEDIA = {"стикер", "gif"}
+
+
+@dataclass
+class Msg:
+    id: int
+    dt: datetime
+    author: str
+    author_id: int | None
+    is_me: bool
+    to_me: bool            # упоминание или ответ на моё сообщение
+    reply_to: int | None
+    text: str
+    media: str | None
+    reactions: int
+    replies: int
+    pinned: bool
+    topic: int | None
+    dup: int = 1           # сколько одинаковых сообщений склеено
+
+
+@dataclass
+class Thread:
+    msgs: list[Msg]
+    score: float = 0.0
+    mandatory: bool = False
+    reasons: list[str] = field(default_factory=list)
+
+    @property
+    def ids(self) -> set[int]:
+        return {m.id for m in self.msgs}
+
+    @property
+    def root(self) -> Msg:
+        return self.msgs[0]
+
+    @property
+    def participants(self) -> int:
+        return len({m.author_id or m.author for m in self.msgs})
+
+    @property
+    def size(self) -> int:
+        return sum(m.dup for m in self.msgs)
+
+    def snippet(self, limit: int = 80) -> str:
+        for m in self.msgs:
+            if len(m.text) >= 15:
+                return short(m.text, limit)
+        return short(self.msgs[0].text or f"[{self.msgs[0].media}]", limit)
+
+
+def plural(n: int, one: str, few: str, many: str) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return f"{n} {one}"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return f"{n} {few}"
+    return f"{n} {many}"
+
+
+def short(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+# ---------- 1. фильтр шума ----------
+
+def to_msgs(rows, tz) -> list[Msg]:
+    out = []
+    for r in rows:
+        keys = r.keys()
+        out.append(Msg(
+            id=r["msg_id"], dt=datetime.fromisoformat(r["date_utc"]).astimezone(tz),
+            author="Я" if r["is_me"] else (r["sender_name"] or "без имени"), author_id=r["sender_id"],
+            is_me=bool(r["is_me"]),
+            to_me=bool(not r["is_me"] and (r["mentioned"] or r["reply_to_me"])),
+            reply_to=r["reply_to"], text=(r["text"] or "")[:MAX_MSG_CHARS],
+            media=r["media"] if "media" in keys else None,
+            reactions=r["reactions"] if "reactions" in keys else 0,
+            replies=r["replies"] if "replies" in keys else 0,
+            pinned=bool(r["pinned"]) if "pinned" in keys else False,
+            topic=r["topic_id"] if "topic_id" in keys else None,
+        ))
+    return out
+
+
+def clean(msgs: list[Msg]) -> list[Msg]:
+    by_id = {m.id: m for m in msgs}
+    out: list[Msg] = []
+    seen: dict[str, Msg] = {}
+    for m in msgs:
+        if m.media in SKIP_MEDIA and not m.text:
+            continue
+        if m.to_me or m.pinned:
+            out.append(m)
+            continue
+        if m.text and not WORD_RE.search(m.text) and not m.media:
+            continue  # только эмодзи/знаки
+        if m.text and ACK_RE.match(m.text) and not m.media:
+            parent = by_id.get(m.reply_to)
+            if not (parent and "?" in parent.text and m.text.lower().strip(" !.") in ("да", "нет", "не")):
+                continue  # «+», «ок», «спасибо»; короткий ответ на вопрос оставляем
+        norm = " ".join(m.text.lower().split())
+        if len(norm) >= 20 and norm in seen:
+            seen[norm].dup += 1
+            continue
+        if len(norm) >= 20:
+            seen[norm] = m
+        out.append(m)
+    return out
+
+
+# ---------- 2. ветки ----------
+
+def threads(msgs: list[Msg], gap_min: int, max_segment: int = 40) -> list[Thread]:
+    parent: dict[int, int] = {m.id: m.id for m in msgs}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    ids = set(parent)
+    last_free: dict[object, Msg] = {}      # последнее сообщение без reply в «потоке» темы
+    seg_size: dict[object, int] = {}
+    for m in msgs:
+        if m.reply_to in ids:
+            union(m.id, m.reply_to)
+            continue
+        lane = m.topic or 0
+        prev = last_free.get(lane)
+        if prev and (m.dt - prev.dt).total_seconds() <= gap_min * 60 and seg_size.get(lane, 0) < max_segment:
+            union(m.id, prev.id)
+            seg_size[lane] = seg_size.get(lane, 0) + 1
+        else:
+            seg_size[lane] = 1
+        last_free[lane] = m
+
+    groups: dict[int, list[Msg]] = {}
+    for m in msgs:
+        groups.setdefault(find(m.id), []).append(m)
+    return sorted((Thread(sorted(g, key=lambda x: (x.dt, x.id))) for g in groups.values()),
+                  key=lambda t: (t.root.dt, t.root.id))
+
+
+# ---------- 3. скоринг ----------
+
+def score(ths: list[Thread], watchlist: list[str]) -> None:
+    mean_react = (sum(sum(m.reactions for m in t.msgs) for t in ths) / len(ths)) if ths else 0
+    words = [w.strip().lower() for w in watchlist if w.strip()]
+    for t in ths:
+        text = " ".join(m.text for m in t.msgs).lower()
+        react = sum(m.reactions for m in t.msgs) + sum(m.replies for m in t.msgs)
+        s = 0.0
+        if any(m.to_me for m in t.msgs):
+            t.mandatory = True
+            t.reasons.append("тебя упомянули")
+        if any(m.pinned for m in t.msgs):
+            t.mandatory = True
+            t.reasons.append("закреп")
+        hits = sum(1 for w in words if w in text)
+        if hits:
+            s += 3 * min(hits, 2)
+            t.reasons.append("watchlist")
+        s += 2 * min(react / (mean_react + 1), 5)
+        s += 1.5 * math.log2(1 + t.participants)
+        s += math.log2(1 + t.size)
+        if DATE_RE.search(text):
+            s += 1
+        if AMOUNT_RE.search(text):
+            s += 1
+        if URL_RE.search(text) or any(m.media and m.media.startswith("файл") for m in t.msgs):
+            s += 0.5
+        t.score = round(s, 2)
+
+
+def unanswered(t: Thread) -> bool:
+    """Вопрос, на который никто не ответил: в ветке пишет один человек и есть «?»."""
+    return len({m.author_id or m.author for m in t.msgs}) == 1 and any("?" in m.text for m in t.msgs)
+
+
+def select(ths: list[Thread], max_topics: int) -> tuple[list[Thread], list[Thread]]:
+    """→ (ветки для модели, ветки «Также обсуждали»)."""
+    must = [t for t in ths if t.mandatory]
+    rest = sorted((t for t in ths if not t.mandatory), key=lambda t: -t.score)
+    trivial = [t for t in rest if t.size == 1 and not unanswered(t) and t.score < 3]
+    rest = [t for t in rest if t not in trivial]
+    room = max(max_topics - len(must), 0)
+    detailed = must + rest[:room]
+    also = rest[room:room + 20]
+    return sorted(detailed, key=lambda t: (t.root.dt, t.root.id)), also
+
+
+# ---------- 4. текст для модели ----------
+
+def thread_lines(t: Thread) -> list[str]:
+    out = []
+    for m in t.msgs:
+        extra = []
+        if m.reply_to in t.ids:
+            extra.append(f"↩#{m.reply_to}")
+        if m.to_me:
+            extra.append("[ТЕБЕ]")
+        if m.pinned:
+            extra.append("[ЗАКРЕП]")
+        if m.dup > 1:
+            extra.append(f"[×{m.dup}]")
+        if m.reactions:
+            extra.append(f"[реакций {m.reactions}]")
+        body = m.text.replace("\n", " ")
+        if m.media:
+            body = f"[{m.media}] {body}".strip()
+        out.append(f"#{m.id} {m.dt:%H:%M} {m.author}{' ' + ' '.join(extra) if extra else ''}: {body}")
+    return out
+
+
+def chunks(lines: list[str], max_tokens: int, overlap: int = 5) -> list[str]:
+    def tok(s: str) -> int:
+        return len(s) // 3 + 1
+
+    if sum(tok(x) for x in lines) <= max_tokens:
+        return ["\n".join(lines)]
+    out, cur, size = [], [], 0
+    for line in lines:
+        if cur and size + tok(line) > max_tokens:
+            out.append("\n".join(cur))
+            cur = cur[-overlap:]
+            size = sum(tok(x) for x in cur)
+        cur.append(line)
+        size += tok(line)
+    if cur:
+        out.append("\n".join(cur))
+    return out
+
+
+MAP_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "topic": {"type": "string"},
+        "gist": {"type": "string"},
+        "facts": {"type": "array", "items": {"type": "string"}},
+        "decisions": {"type": "array", "items": {"type": "string"}},
+        "deadlines": {"type": "array", "items": {"type": "string"}},
+        "open_questions": {"type": "array", "items": {"type": "string"}},
+        "links": {"type": "array", "items": {"type": "string"}},
+        "importance": {"type": "integer", "minimum": 1, "maximum": 5},
+        "category": {"type": "string", "enum": ["новость", "решение", "вопрос", "обсуждение", "полезное", "флуд"]},
+        "source_msg_ids": {"type": "array", "items": {"type": "integer"}},
+    },
+    "required": ["topic", "gist", "facts", "decisions", "deadlines", "open_questions", "links",
+                 "importance", "category", "source_msg_ids"],
+}
+
+TLDR_SCHEMA = {
+    "type": "object",
+    "properties": {"bullets": {"type": "array", "items": {"type": "string"}}},
+    "required": ["bullets"],
+}
+
+
+def merge_parts(parts: list[dict], t: Thread) -> dict:
+    """Склеивает JSON частей одной ветки и проверяет ссылки на сообщения."""
+    ids, texts = t.ids, " ".join(m.text for m in t.msgs)
+    res = {"topic": "", "gist": "", "facts": [], "decisions": [], "deadlines": [], "open_questions": [],
+           "links": [], "importance": 1, "category": "флуд", "source_msg_ids": []}
+    order = ["флуд", "обсуждение", "вопрос", "полезное", "новость", "решение"]
+    gists = []
+    for p in parts:
+        res["topic"] = res["topic"] or str(p.get("topic", "")).strip()
+        if p.get("gist"):
+            gists.append(str(p["gist"]).strip())
+        for k in ("facts", "decisions", "deadlines", "open_questions"):
+            for x in p.get(k) or []:
+                x = str(x).strip()
+                if x and x not in res[k]:
+                    res[k].append(x)
+        for u in p.get("links") or []:
+            u = str(u).strip()
+            if u and u in texts and u not in res["links"]:
+                res["links"].append(u)  # только ссылки, которые реально есть в переписке
+        try:
+            res["importance"] = max(res["importance"], int(p.get("importance", 1)))
+        except (TypeError, ValueError):
+            pass
+        cat = p.get("category", "флуд")
+        if cat in order and order.index(cat) > order.index(res["category"]):
+            res["category"] = cat
+        for i in p.get("source_msg_ids") or []:
+            if isinstance(i, int) and i in ids and i not in res["source_msg_ids"]:
+                res["source_msg_ids"].append(i)
+    res["gist"] = " ".join(gists[:2])
+    if not res["source_msg_ids"]:
+        res["source_msg_ids"] = [t.root.id]
+    res["topic"] = res["topic"] or t.snippet(50)
+    if t.mandatory:
+        res["importance"] = max(res["importance"], 4)
+    return res
+
+
+def merge_same_topics(mapped: list[tuple[Thread, dict]]) -> list[tuple[Thread, dict]]:
+    """Одна тема, разорванная на несколько веток (паузы, длинный день), — одна строка в дайджесте."""
+    out: dict[str, tuple[Thread, dict]] = {}
+    for t, j in mapped:
+        k = re.sub(r"[^a-zа-яё0-9]+", " ", j["topic"].lower()).strip()
+        if k not in out:
+            out[k] = (t, j)
+            continue
+        t0, j0 = out[k]
+        for f in ("facts", "decisions", "deadlines", "open_questions", "links"):
+            j0[f] += [x for x in j[f] if x not in j0[f]]
+        j0["importance"] = max(j0["importance"], j["importance"])
+        if t.mandatory and not t0.mandatory:  # обязательная ветка задаёт ссылку и место в списке
+            j0["source_msg_ids"] = j["source_msg_ids"] + j0["source_msg_ids"]
+            out[k] = (t, j0)
+    return list(out.values())
+
+
+# ---------- 5. сборка дайджеста ----------
+
+def msg_link(source, msg_id: int) -> str | None:
+    topic = source["topic_id"]
+    path = f"{topic}/{msg_id}" if topic and topic != 1 else str(msg_id)
+    if source["username"]:
+        return f"https://t.me/{source['username']}/{path}"
+    cid = str(source["chat_id"])
+    if cid.startswith("-100"):
+        return f"https://t.me/c/{cid[4:]}/{path}"
+    return None  # у обычных (не супер-) групп ссылок на сообщения нет
+
+
+def a(url: str | None, label: str = "→") -> str:
+    return f' <a href="{html.escape(url)}">{label}</a>' if url else ""
+
+
+def e(x) -> str:
+    return html.escape(str(x))
+
+
+def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: list[tuple[Thread, dict]],
+           also: list[Thread], tldr: list[str]) -> str:
+    link = lambda i: msg_link(source, i)  # noqa: E731
+    lines = [f"📌 <b>{e(source['title'])}</b> · {day:%d.%m} · {raw_count} сообщ. → "
+             f"{plural(len(ths), 'ветка', 'ветки', 'веток')}"]
+
+    mentions = [m for t in ths for m in t.msgs if m.to_me]
+    if mentions:
+        lines += ["", "⚡ <b>Требует внимания</b>"]
+        lines += [f"• {e(m.author)}: «{e(short(m.text or '[' + (m.media or '') + ']', 160))}»{a(link(m.id))}"
+                  for m in mentions[:10]]
+
+    important = [(t, j) for t, j in mapped if j["category"] != "флуд" or t.mandatory]
+    calm = not mentions and not any(j["importance"] >= 3 or t.mandatory for t, j in mapped)
+    if calm:
+        lines += ["", f"😴 Спокойный день: {plural(len(ths), 'ветка', 'ветки', 'веток')}, ничего срочного."]
+    elif tldr:
+        lines += ["", "🧭 <b>Главное</b>"] + [f"• {e(b)}" for b in tldr[:5]]
+
+    if important:
+        lines += ["", "🗂 <b>Темы</b>"]
+        ranked = sorted(important, key=lambda x: (-int(x[0].mandatory), -x[1]["importance"], -x[0].score))
+        for n, (t, j) in enumerate(ranked, 1):
+            lines.append(f"{n}. <b>{e(j['topic'])}</b> — {e(j['gist'])}{a(link(j['source_msg_ids'][0]))}")
+            for d in j["decisions"][:3]:
+                lines.append(f"   ✅ {e(d)}")
+            for d in j["deadlines"][:3]:
+                lines.append(f"   📅 {e(d)}")
+            for f in j["facts"][:3]:
+                lines.append(f"   • {e(f)}")
+
+    questions = [(q, j["source_msg_ids"][0]) for t, j in mapped for q in j["open_questions"]]
+    questions += [(t.snippet(120), t.root.id) for t in also if unanswered(t)]
+    questions = list({q.lower().strip(" ?"): (q, i) for q, i in reversed(questions)}.values())[::-1]
+    if questions:
+        lines += ["", "❓ <b>Открытые вопросы</b>"] + [f"• {e(q)}{a(link(i))}" for q, i in questions[:8]]
+
+    links = [u for _, j in mapped for u in j["links"]]
+    files = list({m.media: (m.media, m.id) for t, _ in mapped for m in reversed(t.msgs)
+                  if m.media and m.media.startswith("файл") and m.media != "файл"}.values())
+    if links or files:
+        lines += ["", "🔗 <b>Полезное</b>"]
+        lines += [f"• {e(u)}" for u in dict.fromkeys(links)][:8]
+        lines += [f"• [{e(f)}]{a(link(i))}" for f, i in files[:5]]
+
+    extra = [(j["topic"], j["source_msg_ids"][0]) for t, j in mapped if (t, j) not in important]
+    extra += [(t.snippet(70), t.root.id) for t in also if not unanswered(t)]
+    if extra:
+        lines += ["", "💬 <b>Также обсуждали</b>"]
+        lines += [f"• {e(x)}{a(link(i))}" for x, i in extra[:15]]
+    return "\n".join(lines)

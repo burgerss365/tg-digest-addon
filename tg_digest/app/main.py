@@ -160,35 +160,45 @@ async def index():
             parts.append("<form method='post' action='login/password'>Облачный пароль (2FA): "
                          "<input type='password' name='password'> <button>Войти</button></form>")
 
-    # чаты
+    # чаты и темы
     if tg.authorized:
-        chats = db.list_chats()
-        parts.append("<h2>Чаты</h2>")
+        sources = db.list_sources()
+        parts.append("<h2>Чаты и темы</h2>")
         parts.append("<form method='post' action='chats/refresh'><button class='gray'>Обновить список из Telegram</button></form>")
-        if chats:
+        if sources:
             opts = lambda cur: "".join(  # noqa: E731
                 f"<option value='{d}' {'selected' if d == cur else ''}>{d} дн.</option>" for d in BACKFILL_CHOICES)
             parts.append("<form method='post' action='chats/save'><table>"
-                         "<tr><th>Сводка</th><th>Чат</th><th>Тип</th><th>Помечать прочитанным</th><th>Первая сводка</th></tr>")
-            for c in chats:
-                cid = c["id"]
+                         "<tr><th>Дайджест</th><th>Чат / тема</th><th>Тип</th><th>Помечать прочитанным</th>"
+                         "<th>Первая сводка</th></tr>")
+            for c in sources:
+                k = e(c["key"])
                 if c["backfilled"]:
-                    first = "✅ готова"
+                    first = (f"✅ готова <button class='gray' name='reset' value='{k}' formaction='sources/reset' "
+                             f"title='Пересчитать первую сводку заново'>↺</button>")
                 elif c["selected"]:
-                    first = (f"<select name='days_{cid}'>{opts(c['backfill_days'] or settings.default_backfill_days)}"
-                             f"</select> ⏳")
+                    first = (f"<select name='days_{k}'>{opts(c['backfill_days'] or settings.default_backfill_days)}"
+                             f"</select> ⏳ <button class='gray' name='reset' value='{k}' formaction='sources/reset' "
+                             f"title='Начать первую сводку заново с первого дня'>↺</button>")
                 else:
-                    first = f"<select name='days_{cid}'>{opts(settings.default_backfill_days)}</select>"
+                    first = f"<select name='days_{k}'>{opts(settings.default_backfill_days)}</select>"
+                title = e(c["title"])
+                if c["topic_id"]:
+                    title = "&nbsp;&nbsp;&nbsp;↳ " + e(c["title"].split(" / ", 1)[-1])
+                elif c["is_forum"]:
+                    title += (f" <button class='gray' name='chat' value='{c['chat_id']}' formaction='topics/refresh' "
+                              f"title='Показать темы этой группы'>Темы</button>")
                 parts.append(
-                    f"<tr><td><input type='checkbox' name='sel_{cid}' {'checked' if c['selected'] else ''}></td>"
-                    f"<td>{e(c['title'])}</td><td class='muted'>{e(c['kind'])}</td>"
-                    f"<td><input type='checkbox' name='read_{cid}' {'checked' if c['mark_read'] else ''}></td>"
+                    f"<tr><td><input type='checkbox' name='sel_{k}' {'checked' if c['selected'] else ''}></td>"
+                    f"<td>{title}</td><td class='muted'>{e(c['kind'])}</td>"
+                    f"<td><input type='checkbox' name='read_{k}' {'checked' if c['mark_read'] else ''}></td>"
                     f"<td>{first}</td></tr>")
             parts.append("</table><button>Сохранить</button></form>")
-            parts.append("<p class='muted'>Новые отмеченные чаты сразу встают в очередь на первую сводку "
-                         "за выбранный период — по одному дню, от старого к вчерашнему, каждый день отдельным сообщением. "
-                         "Период у чата в очереди (⏳) можно поменять до окончания первой сводки. «Помечать прочитанным» срабатывает только после успешной "
-                         "публикации и только до последнего сообщения, вошедшего в сводку; упоминания (@) не снимаются.</p>")
+            parts.append("<p class='muted'>Отметь чат целиком или отдельные темы (кнопка «Темы» у групп-форумов) — "
+                         "у каждой темы свой дайджест. Новые отмеченные встают в очередь на первую сводку: по одному дню, "
+                         "от старого к вчерашнему. ↺ — пересчитать первую сводку заново (старые сообщения в канале "
+                         "удали сам). «Помечать прочитанным» — только после успешной публикации и только до последнего "
+                         "сообщения дня; упоминания (@) не снимаются.</p>")
         else:
             parts.append("<p>Список пуст — нажми «Обновить список из Telegram».</p>")
 
@@ -204,6 +214,14 @@ async def index():
                      f"генерация {b.get('output_tps')} ток/с, загрузка модели {b.get('load_s')} с, "
                      f"всего {b.get('total_s')} с</div>")
 
+    recent = db.query("SELECT kind, period_start, text, created_at FROM summaries ORDER BY id DESC LIMIT 5")
+    if recent:
+        parts.append("<h2>Последние дайджесты</h2>")
+        for r in recent:
+            # текст — наш собственный HTML (содержимое уже экранировано при сборке)
+            body = r["text"].replace("\n", "<br>")
+            parts.append(f"<details class='card'><summary>{e(r['period_start'])} · "
+                         f"{e(r['kind'].split(':', 1)[-1])}</summary><div style='margin-top:8px'>{body}</div></details>")
     parts.append("<h2>Журнал</h2><div class='card'><pre>" + e("\n".join(digest.events) or "пусто") + "</pre></div>")
     parts.append("<p class='muted'>Обновить страницу, чтобы увидеть прогресс.</p></body></html>")
     return "".join(parts)
@@ -255,23 +273,46 @@ async def chats_refresh():
         return back(f"Ошибка: {ex}")
 
 
+@app.post("/topics/refresh")
+async def topics_refresh(chat: int = Form(...)):
+    try:
+        n = await tg.refresh_topics(chat)
+        return back(f"Тем загружено: {n}")
+    except Exception as ex:  # noqa: BLE001
+        return back(f"Ошибка загрузки тем: {ex}")
+
+
+@app.post("/sources/reset")
+async def sources_reset(reset: str = Form(...)):
+    if digest.lock.locked():
+        return back("Сейчас идёт обработка — нажми «Остановить», дождись остановки и повтори")
+    src = db.get_source(reset)
+    if not src:
+        return back("Источник не найден")
+    digest.reset_backfill(reset)
+    spawn(digest.run_pending_backfills())
+    return back(f"«{src['title']}»: первая сводка начата заново с первого дня")
+
+
 @app.post("/chats/save")
 async def chats_save(request: Request):
     form = await request.form()
     newly = 0
-    for c in db.list_chats():
-        cid = c["id"]
-        sel = int(f"sel_{cid}" in form)
-        read = int(f"read_{cid}" in form)
+    for c in db.list_sources():
+        k = c["key"]
+        sel = int(f"sel_{k}" in form)
+        read = int(f"read_{k}" in form)
         days = c["backfill_days"]
-        if sel and not c["backfilled"] and f"days_{cid}" in form:
-            days = int(form[f"days_{cid}"])
+        if sel and not c["backfilled"] and f"days_{k}" in form:
+            days = int(form[f"days_{k}"])
             if not c["selected"]:
                 newly += 1
-        db.execute("UPDATE chats SET selected=?, mark_read=?, backfill_days=? WHERE id=?", (sel, read, days, cid))
+        db.execute("UPDATE sources SET selected=?, mark_read=?, backfill_days=? WHERE key=?", (sel, read, days, k))
     if newly:
+        busy = digest.lock.locked()
         spawn(digest.run_pending_backfills())
-        return back(f"Сохранено. Первая сводка запущена для чатов: {newly}")
+        return back(f"Сохранено. Первая сводка для новых ({newly}) "
+                    + ("начнётся после текущей обработки" if busy else "запущена"))
     return back("Сохранено")
 
 

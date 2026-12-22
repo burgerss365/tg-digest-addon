@@ -1,4 +1,4 @@
-"""SQLite: чаты, сообщения, сводки, служебные значения."""
+"""SQLite: источники (чаты и темы), сообщения, сводки, служебные значения."""
 import os
 import sqlite3
 import threading
@@ -11,10 +11,14 @@ _lock = threading.Lock()
 _conn: sqlite3.Connection | None = None
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS chats (
-    id            INTEGER PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS sources (
+    key           TEXT PRIMARY KEY,          -- "<chat_id>" или "<chat_id>/<topic_id>"
+    chat_id       INTEGER NOT NULL,
+    topic_id      INTEGER,                   -- NULL = весь чат
     title         TEXT NOT NULL,
     kind          TEXT NOT NULL,
+    username      TEXT,
+    is_forum      INTEGER NOT NULL DEFAULT 0,
     selected      INTEGER NOT NULL DEFAULT 0,
     mark_read     INTEGER NOT NULL DEFAULT 0,
     backfill_days INTEGER,
@@ -46,6 +50,18 @@ CREATE TABLE IF NOT EXISTS summaries (
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
 """
 
+# колонки, добавленные в 0.2.0 (старые базы дополняются через ALTER TABLE)
+MESSAGE_EXTRA = {
+    "topic_id": "INTEGER",
+    "fwd": "INTEGER NOT NULL DEFAULT 0",
+    "media": "TEXT",
+    "reactions": "INTEGER NOT NULL DEFAULT 0",
+    "replies": "INTEGER NOT NULL DEFAULT 0",
+    "views": "INTEGER",
+    "pinned": "INTEGER NOT NULL DEFAULT 0",
+    "edited": "INTEGER NOT NULL DEFAULT 0",
+}
+
 
 def conn() -> sqlite3.Connection:
     global _conn
@@ -55,7 +71,23 @@ def conn() -> sqlite3.Connection:
         _conn.row_factory = sqlite3.Row
         _conn.execute("PRAGMA journal_mode=WAL")
         _conn.executescript(SCHEMA)
+        _migrate(_conn)
     return _conn
+
+
+def _migrate(c: sqlite3.Connection) -> None:
+    cols = {r["name"] for r in c.execute("PRAGMA table_info(messages)")}
+    for name, ddl in MESSAGE_EXTRA.items():
+        if name not in cols:
+            c.execute(f"ALTER TABLE messages ADD COLUMN {name} {ddl}")
+    # 0.1.x: таблица chats → sources (выбор чатов сохраняется)
+    if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chats'").fetchone():
+        c.execute("""INSERT OR IGNORE INTO sources(key,chat_id,title,kind,selected,mark_read,backfill_days,backfilled,updated_at)
+                     SELECT CAST(id AS TEXT), id, title, kind, selected, mark_read, backfill_days, backfilled, updated_at
+                     FROM chats""")
+        c.execute("DROP TABLE chats")
+        # ключи backfill_next_<chat_id> совпадают с новым форматом backfill_next_<key> — переносить нечего
+    c.commit()
 
 
 def execute(sql: str, params=()) -> None:
@@ -87,57 +119,82 @@ def kv_set(key: str, value: str) -> None:
             (key, value))
 
 
+def kv_del(key: str) -> None:
+    execute("DELETE FROM kv WHERE key=?", (key,))
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-# ---------- чаты ----------
+# ---------- источники ----------
 
-def upsert_chats(chats: list[tuple[int, str, str]]) -> None:
+def source_key(chat_id: int, topic_id: int | None) -> str:
+    return f"{chat_id}/{topic_id}" if topic_id else str(chat_id)
+
+
+def upsert_sources(rows: list[dict]) -> None:
     ts = now_iso()
     executemany(
-        "INSERT INTO chats(id,title,kind,updated_at) VALUES(?,?,?,?) "
-        "ON CONFLICT(id) DO UPDATE SET title=excluded.title, kind=excluded.kind, updated_at=excluded.updated_at",
-        [(cid, title, kind, ts) for cid, title, kind in chats],
+        "INSERT INTO sources(key,chat_id,topic_id,title,kind,username,is_forum,updated_at) "
+        "VALUES(:key,:chat_id,:topic_id,:title,:kind,:username,:is_forum,:ts) "
+        "ON CONFLICT(key) DO UPDATE SET title=excluded.title, kind=excluded.kind, username=excluded.username, "
+        "is_forum=excluded.is_forum, updated_at=excluded.updated_at",
+        [{**r, "ts": ts} for r in rows],
     )
 
 
-def list_chats() -> list[sqlite3.Row]:
-    return query("SELECT * FROM chats ORDER BY selected DESC, title COLLATE NOCASE")
+def list_sources() -> list[sqlite3.Row]:
+    # чаты по алфавиту, темы сразу под своим чатом
+    return query("""
+        SELECT s.* FROM sources s
+        LEFT JOIN sources p ON p.key = CAST(s.chat_id AS TEXT)
+        ORDER BY COALESCE(p.selected, s.selected) DESC, COALESCE(p.title, s.title) COLLATE NOCASE,
+                 s.chat_id, s.topic_id IS NOT NULL, s.title COLLATE NOCASE
+    """)
 
 
-def selected_chats() -> list[sqlite3.Row]:
-    return query("SELECT * FROM chats WHERE selected=1 ORDER BY title COLLATE NOCASE")
+def selected_sources() -> list[sqlite3.Row]:
+    return query("SELECT * FROM sources WHERE selected=1 ORDER BY title COLLATE NOCASE, key")
 
 
-def get_chat(chat_id: int) -> sqlite3.Row | None:
-    rows = query("SELECT * FROM chats WHERE id=?", (chat_id,))
+def get_source(key: str) -> sqlite3.Row | None:
+    rows = query("SELECT * FROM sources WHERE key=?", (key,))
     return rows[0] if rows else None
 
 
 # ---------- сообщения ----------
 
-def save_messages(rows: list[tuple]) -> None:
+MSG_COLS = ("chat_id", "msg_id", "date_utc", "sender_id", "sender_name", "is_me", "mentioned", "reply_to",
+            "text", "topic_id", "fwd", "media", "reactions", "replies", "views", "pinned", "edited")
+
+
+def save_messages(rows: list[dict]) -> None:
     if rows:
         executemany(
-            "INSERT OR REPLACE INTO messages"
-            "(chat_id,msg_id,date_utc,sender_id,sender_name,is_me,mentioned,reply_to,text) "
-            "VALUES(?,?,?,?,?,?,?,?,?)",
+            f"INSERT OR REPLACE INTO messages({','.join(MSG_COLS)}) VALUES({','.join(':' + c for c in MSG_COLS)})",
             rows,
         )
 
 
-def messages_between(chat_id: int, start_utc: str, end_utc: str) -> list[sqlite3.Row]:
-    """Сообщения за период + признак «ответ на моё сообщение»."""
+def messages_between(chat_id: int, start_utc: str, end_utc: str, topic_id: int | None = None) -> list[sqlite3.Row]:
+    """Сообщения за период (для темы — только её) + признак «ответ на моё сообщение»."""
+    if topic_id == 1:  # тема General: у её сообщений нет признака темы
+        topic_sql, extra = " AND (m.topic_id IS NULL OR m.topic_id = 1)", ()
+    elif topic_id:
+        topic_sql, extra = " AND m.topic_id = ?", (topic_id,)
+    else:
+        topic_sql, extra = "", ()
+    params = (chat_id, start_utc, end_utc) + extra
     return query(
-        """
+        f"""
         SELECT m.*, COALESCE(p.is_me, 0) AS reply_to_me
         FROM messages m
         LEFT JOIN messages p ON p.chat_id = m.chat_id AND p.msg_id = m.reply_to
-        WHERE m.chat_id = ? AND m.date_utc >= ? AND m.date_utc < ?
+        WHERE m.chat_id = ? AND m.date_utc >= ? AND m.date_utc < ?{topic_sql}
         ORDER BY m.date_utc, m.msg_id
         """,
-        (chat_id, start_utc, end_utc),
+        params,
     )
 
 
@@ -145,6 +202,7 @@ def purge_old_messages(before_utc: str) -> None:
     execute("DELETE FROM messages WHERE date_utc < ?", (before_utc,))
 
 
-def save_summary(chat_id: int, kind: str, start: str, end: str, text: str) -> None:
+def save_summary(source_key_: str, kind: str, start: str, end: str, text: str) -> None:
+    # колонка chat_id в summaries исторически INTEGER; ключ источника кладём в kind
     execute("INSERT INTO summaries(chat_id,kind,period_start,period_end,text,created_at) VALUES(?,?,?,?,?,?)",
-            (chat_id, kind, start, end, text, now_iso()))
+            (0, f"{kind}:{source_key_}", start, end, text, now_iso()))

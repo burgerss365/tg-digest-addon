@@ -14,7 +14,7 @@ class Settings:
     api_hash: str = ""
     bot_token: str = ""
     channel_id: str = ""
-    ollama_url: str = "http://ollama:11434"
+    ollama_url: str = "http://172.30.32.1:11434"
     model: str = "qwen3:4b"
     num_ctx: int = 16384
     num_thread: int = 6
@@ -23,6 +23,14 @@ class Settings:
     daily_time: str = "10:00"
     default_backfill_days: int = 30
     retention_days: int = 120
+    max_topics: int = 20
+    thread_gap_min: int = 25
+    watchlist: str = ("дедлайн, срок, перенос, отмен, важно, внимание, срочно, собрание, встреча, "
+                      "обновлени, прошивк, отзыв, акци, скидк, бесплатно")
+
+    @property
+    def watch_words(self) -> list[str]:
+        return [w.strip() for w in self.watchlist.split(",") if w.strip()]
 
     @property
     def tz(self) -> ZoneInfo:

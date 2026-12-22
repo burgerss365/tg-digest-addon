@@ -1,4 +1,5 @@
 """Клиент Ollama: один запрос за раз, без thinking, явный контекст, выгрузка модели после работы."""
+import json
 import logging
 import re
 import time
@@ -16,7 +17,7 @@ class LLM:
         self.s = settings
         self.last_stats: dict = {}
 
-    async def chat(self, system: str, user: str, max_tokens: int = 1200) -> str:
+    async def chat(self, system: str, user: str, max_tokens: int = 1200, fmt: dict | None = None) -> str:
         payload = {
             "model": self.s.model,
             "stream": False,
@@ -33,6 +34,8 @@ class LLM:
                 "temperature": 0.2,
             },
         }
+        if fmt:
+            payload["format"] = fmt  # структурированный ответ строго по JSON-схеме
         t0 = time.monotonic()
         async with httpx.AsyncClient(timeout=httpx.Timeout(3600, connect=15)) as client:
             r = await client.post(f"{self.s.ollama_url.rstrip('/')}/api/chat", json=payload)
@@ -51,6 +54,22 @@ class LLM:
                         prompt_tokens, self.s.num_ctx)
         text = data.get("message", {}).get("content", "")
         return strip_thinking(text)
+
+    async def chat_json(self, system: str, user: str, schema: dict, max_tokens: int = 700) -> dict:
+        """Ответ модели как JSON по схеме; при битом JSON — одна повторная попытка."""
+        for _ in range(2):
+            raw = await self.chat(system, user, max_tokens, fmt=schema)
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError:
+                m = re.search(r"\{.*\}", raw, re.S)
+                if m:
+                    try:
+                        return json.loads(m.group(0))
+                    except json.JSONDecodeError:
+                        pass
+                log.warning("модель вернула не JSON: %s", raw[:200])
+        return {}
 
     async def benchmark(self) -> dict:
         sample = ("[09:12] Анна: Коллеги, напоминаю, что отчёт по проекту нужно сдать до пятницы.\n"
