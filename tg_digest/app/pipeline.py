@@ -133,7 +133,7 @@ def clean(msgs: list[Msg]) -> list[Msg]:
 
 # ---------- 2. ветки ----------
 
-def threads(msgs: list[Msg], gap_min: int, max_segment: int = 40) -> list[Thread]:
+def threads(msgs: list[Msg], gap_min: int, max_segment: int = 25) -> list[Thread]:
     parent: dict[int, int] = {m.id: m.id for m in msgs}
 
     def find(x: int) -> int:
@@ -342,6 +342,20 @@ def merge_same_topics(mapped: list[tuple[Thread, dict]]) -> list[tuple[Thread, d
     return list(out.values())
 
 
+def rank(t: Thread, j: dict) -> tuple:
+    return (-int(t.mandatory), -j["importance"], -t.score)
+
+
+def pick_topics(mapped: list[tuple[Thread, dict]], limit: int = 8) -> list[tuple[Thread, dict]]:
+    """Темы для раздела «Темы». Категорию модели не берём на веру: маленькие модели часто ставят «флуд»
+    всему подряд. Решают обязательность, важность от модели и наш скоринг (топ-3 по сигналам — всегда)."""
+    by_score = {id(t) for t, _ in sorted(mapped, key=lambda x: -x[0].score)[:3]}
+    keep = [(t, j) for t, j in mapped
+            if t.mandatory or j["importance"] >= 3 or id(t) in by_score
+            or (j["importance"] == 2 and j["category"] != "флуд")]
+    return sorted(keep, key=lambda x: rank(*x))[:limit]
+
+
 # ---------- 5. сборка дайджеста ----------
 
 def msg_link(source, msg_id: int) -> str | None:
@@ -375,8 +389,8 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
         lines += [f"• {e(m.author)}: «{e(short(m.text or '[' + (m.media or '') + ']', 160))}»{a(link(m.id))}"
                   for m in mentions[:10]]
 
-    important = [(t, j) for t, j in mapped if j["category"] != "флуд" or t.mandatory]
-    calm = not mentions and not any(j["importance"] >= 3 or t.mandatory for t, j in mapped)
+    important = pick_topics(mapped)
+    calm = not mentions and not important
     if calm:
         lines += ["", f"😴 Спокойный день: {plural(len(ths), 'ветка', 'ветки', 'веток')}, ничего срочного."]
     elif tldr:
@@ -384,8 +398,7 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
 
     if important:
         lines += ["", "🗂 <b>Темы</b>"]
-        ranked = sorted(important, key=lambda x: (-int(x[0].mandatory), -x[1]["importance"], -x[0].score))
-        for n, (t, j) in enumerate(ranked, 1):
+        for n, (t, j) in enumerate(important, 1):
             lines.append(f"{n}. <b>{e(j['topic'])}</b> — {e(j['gist'])}{a(link(j['source_msg_ids'][0]))}")
             for d in j["decisions"][:3]:
                 lines.append(f"   ✅ {e(d)}")
@@ -394,14 +407,14 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
             for f in j["facts"][:3]:
                 lines.append(f"   • {e(f)}")
 
-    questions = [(q, j["source_msg_ids"][0]) for t, j in mapped for q in j["open_questions"]]
-    questions += [(t.snippet(120), t.root.id) for t in also if unanswered(t)]
+    questions = [(q, j["source_msg_ids"][0]) for t, j in important if j["importance"] >= 3 or t.mandatory
+                 for q in j["open_questions"][:2]]
     questions = list({q.lower().strip(" ?"): (q, i) for q, i in reversed(questions)}.values())[::-1]
     if questions:
-        lines += ["", "❓ <b>Открытые вопросы</b>"] + [f"• {e(q)}{a(link(i))}" for q, i in questions[:8]]
+        lines += ["", "❓ <b>Открытые вопросы</b>"] + [f"• {e(q)}{a(link(i))}" for q, i in questions[:5]]
 
-    links = [u for _, j in mapped for u in j["links"]]
-    files = list({m.media: (m.media, m.id) for t, _ in mapped for m in reversed(t.msgs)
+    links = [u for _, j in important for u in j["links"]]
+    files = list({m.media: (m.media, m.id) for t, _ in important for m in reversed(t.msgs)
                   if m.media and m.media.startswith("файл") and m.media != "файл"}.values())
     if links or files:
         lines += ["", "🔗 <b>Полезное</b>"]
@@ -409,7 +422,7 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
         lines += [f"• [{e(f)}]{a(link(i))}" for f, i in files[:5]]
 
     extra = [(j["topic"], j["source_msg_ids"][0]) for t, j in mapped if (t, j) not in important]
-    extra += [(t.snippet(70), t.root.id) for t in also if not unanswered(t)]
+    extra += [(t.snippet(70), t.root.id) for t in also]
     if extra:
         lines += ["", "💬 <b>Также обсуждали</b>"]
         lines += [f"• {e(x)}{a(link(i))}" for x, i in extra[:15]]
