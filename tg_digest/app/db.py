@@ -48,6 +48,16 @@ CREATE TABLE IF NOT EXISTS summaries (
     created_at   TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS topics (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_key TEXT NOT NULL,
+    chat_id    INTEGER NOT NULL,
+    day        TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    gist       TEXT NOT NULL,
+    msg_ids    TEXT NOT NULL,          -- JSON-список id сообщений ветки
+    created_at TEXT NOT NULL
+);
 """
 
 # колонки, добавленные в 0.2.0 (старые базы дополняются через ALTER TABLE)
@@ -206,3 +216,50 @@ def save_summary(source_key_: str, kind: str, start: str, end: str, text: str) -
     # колонка chat_id в summaries исторически INTEGER; ключ источника кладём в kind
     execute("INSERT INTO summaries(chat_id,kind,period_start,period_end,text,created_at) VALUES(?,?,?,?,?,?)",
             (0, f"{kind}:{source_key_}", start, end, text, now_iso()))
+
+
+# ---------- темы дайджеста (для «подробнее» и вопросов в боте) ----------
+
+def save_topic(source_key_: str, chat_id: int, day: str, title: str, gist: str, msg_ids: list[int]) -> int:
+    import json
+    with _lock:
+        c = conn()
+        cur = c.execute("INSERT INTO topics(source_key,chat_id,day,title,gist,msg_ids,created_at) VALUES(?,?,?,?,?,?,?)",
+                        (source_key_, chat_id, day, title, gist, json.dumps(msg_ids), now_iso()))
+        c.commit()
+        return cur.lastrowid
+
+
+def get_topic(topic_id: int) -> sqlite3.Row | None:
+    rows = query("SELECT * FROM topics WHERE id=?", (topic_id,))
+    return rows[0] if rows else None
+
+
+def recent_topics(limit: int = 20) -> list[sqlite3.Row]:
+    return query("SELECT * FROM topics ORDER BY id DESC LIMIT ?", (limit,))
+
+
+def messages_by_ids(chat_id: int, ids: list[int]) -> list[sqlite3.Row]:
+    if not ids:
+        return []
+    marks = ",".join("?" * len(ids))
+    return query(
+        f"""SELECT m.*, COALESCE(p.is_me, 0) AS reply_to_me FROM messages m
+            LEFT JOIN messages p ON p.chat_id = m.chat_id AND p.msg_id = m.reply_to
+            WHERE m.chat_id = ? AND m.msg_id IN ({marks}) ORDER BY m.date_utc, m.msg_id""",
+        (chat_id, *ids),
+    )
+
+
+def search_messages(chat_ids: list[int], words: list[str], since_utc: str, limit: int = 80) -> list[sqlite3.Row]:
+    """Простой поиск по словам: сообщения, где встречается больше всего слов запроса."""
+    if not chat_ids or not words:
+        return []
+    hit = " + ".join("(instr(lower(m.text), ?) > 0)" for _ in words)
+    marks = ",".join("?" * len(chat_ids))
+    return query(
+        f"""SELECT m.*, 0 AS reply_to_me, ({hit}) AS hits FROM messages m
+            WHERE m.chat_id IN ({marks}) AND m.date_utc >= ? AND ({hit}) > 0
+            ORDER BY hits DESC, m.date_utc DESC LIMIT ?""",
+        (*[w.lower() for w in words], *chat_ids, since_utc, *[w.lower() for w in words], limit),
+    )

@@ -12,6 +12,7 @@ from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
 from . import db
+from .bot import Bot
 from .digest import Digest
 from .llm import LLM
 from .settings import load_settings
@@ -27,6 +28,7 @@ settings = load_settings()
 tg = Telegram(settings)
 llm = LLM(settings)
 digest = Digest(settings, tg, llm)
+bot = Bot(settings, tg, llm, digest)
 ui_state = {"login_step": "phone", "flash": "", "bench": None}
 bg_tasks: set[asyncio.Task] = set()
 ingress_prefix: contextvars.ContextVar[str] = contextvars.ContextVar("ingress_prefix", default="")
@@ -73,6 +75,7 @@ async def lifespan(_: FastAPI):
     except Exception as e:  # noqa: BLE001
         digest.event(f"Telegram: не удалось подключиться: {e}")
     spawn(scheduler())
+    spawn(bot.run())
     yield
     if tg.client:
         await tg.client.disconnect()
@@ -137,7 +140,8 @@ async def index():
     parts.append(f"<b>Модель:</b> {e(settings.model)} · контекст {settings.num_ctx} · потоков {settings.num_thread}<br>")
     parts.append(f"<b>Следующая сводка:</b> {next_run_time():%d.%m.%Y %H:%M} "
                  f"<span class='muted'>({e(settings.tz.key)})</span><br>")
-    parts.append(f"<b>Публикация:</b> {'бот → ' + e(settings.channel_id) if settings.bot_ready else '❌ не настроена (bot_token / channel_id)'}")
+    parts.append(f"<b>Публикация:</b> {'бот → ' + e(settings.channel_id) if settings.bot_ready else '❌ не настроена (bot_token / channel_id)'}<br>")
+    parts.append(f"<b>Вопросы в личке бота:</b> {e(bot.status)}")
     parts.append("</div>")
 
     # вход в Telegram

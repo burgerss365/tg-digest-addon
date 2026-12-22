@@ -30,13 +30,16 @@ SYSTEM_MAP = """Ты извлекаешь факты из одной ветки 
 - open_questions — вопросы, на которые в ветке нет ответа;
 - links — только URL, которые есть в сообщениях;
 - importance 1–5: 5 — новость, изменение, решение или срок, важные многим; 3 — полезное обсуждение
-  с конкретикой (цены, характеристики, опыт, адреса); 1 — только приветствия, шутки, эмоции;
-- category «флуд» — только если в ветке нет ни одного факта, совета или вопроса по делу;
+  с конкретикой (цены, характеристики, опыт, адреса, настройки); 1 — приветствия, эмоции, болтовня;
+- шутки, мемы, ирония, приколы, оффтоп, «оцените фото» — это category «флуд» и importance 1,
+  даже если у них много реакций;
+- не больше 3 фактов, коротко; номера сообщений в текст не вставляй;
 - source_msg_ids — номера (#…) 1–3 ключевых сообщений.
 Пометка [ТЕБЕ] — сообщение адресовано пользователю, [ЗАКРЕП] — закреплённое сообщение."""
 
 SYSTEM_TLDR = """Ниже темы дня из Telegram-группы. Составь 3–5 самых важных пунктов дня для читателя, по-русски, коротко,
-каждый пункт — одно предложение с конкретикой (числа, даты, названия дословно). Ничего не выдумывай. Строго JSON по схеме."""
+каждый пункт — одно предложение с конкретикой (числа, даты, названия дословно). Только по делу: шутки и болтовню пропускай.
+Ничего не выдумывай. Строго JSON по схеме."""
 
 
 class Digest:
@@ -46,6 +49,7 @@ class Digest:
         self.status = "ожидание"
         self.cancel_requested = False
         self.events: deque[str] = deque(maxlen=80)
+        self.bot_username: str | None = None  # для ссылок «подробнее по теме» (задаёт бот при старте)
 
     # ---------- служебное ----------
 
@@ -83,7 +87,7 @@ class Digest:
             parts = []
             for chunk in pl.chunks(pl.thread_lines(t), self.s.chunk_tokens):
                 parts.append(await self.llm.chat_json(
-                    SYSTEM_MAP, f"Группа «{src['title']}», {day:%d.%m.%Y}.\nВетка:\n{chunk}", pl.MAP_SCHEMA, 600))
+                    SYSTEM_MAP, f"Группа «{src['title']}», {day:%d.%m.%Y}.\nВетка:\n{chunk}", pl.MAP_SCHEMA, 900))
                 parts_total += 1
             mapped.append((t, pl.merge_parts([p for p in parts if p], t)))
         mapped = pl.merge_same_topics(mapped)
@@ -96,11 +100,20 @@ class Digest:
             brief = "\n".join(f"- {j['topic']}: {j['gist']} {'; '.join(j['decisions'] + j['deadlines'])}"
                               for _, j in top)
             res = await self.llm.chat_json(SYSTEM_TLDR, brief, pl.TLDR_SCHEMA, 400)
-            tldr = [str(b) for b in res.get("bullets", []) if str(b).strip()]
+            tldr = [pl.tidy(b) for b in res.get("bullets", []) if str(b).strip()]
         if not tldr:
             tldr = [f"{j['topic']}: {j['gist']}" for _, j in top[:3]]
 
-        text = pl.render(src, datetime.combine(day, time(0)), len(rows), ths, mapped, also, tldr)
+        # темы по делу сохраняем: по ссылке из заголовка бот пришлёт подробности и ответит на вопросы
+        deep = {}
+        for t, j in mapped:
+            if pl.useful(t, j):
+                tid = db.save_topic(src["key"], src["chat_id"], day.isoformat(), j["topic"], j["gist"],
+                                    sorted(t.ids))
+                if self.bot_username:
+                    deep[id(t)] = f"https://t.me/{self.bot_username}?start=t{tid}"
+
+        text = pl.render(src, datetime.combine(day, time(0)), len(rows), ths, mapped, tldr, deep)
         stats = dict(raw=len(rows), clean=len(msgs), threads=len(ths), llm=len(detailed), parts=parts_total,
                      minutes=round((clock.monotonic() - t0) / 60, 1))
         return text, max_id, stats

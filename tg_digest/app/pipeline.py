@@ -189,7 +189,8 @@ def score(ths: list[Thread], watchlist: list[str]) -> None:
         if hits:
             s += 3 * min(hits, 2)
             t.reasons.append("watchlist")
-        s += 2 * min(react / (mean_react + 1), 5)
+        concrete = bool(DATE_RE.search(text) or AMOUNT_RE.search(text) or URL_RE.search(text) or hits)
+        s += (2 if concrete else 0.7) * min(react / (mean_react + 1), 5)
         s += 1.5 * math.log2(1 + t.participants)
         s += math.log2(1 + t.size)
         if DATE_RE.search(text):
@@ -265,14 +266,14 @@ MAP_SCHEMA = {
     "properties": {
         "topic": {"type": "string"},
         "gist": {"type": "string"},
-        "facts": {"type": "array", "items": {"type": "string"}},
-        "decisions": {"type": "array", "items": {"type": "string"}},
-        "deadlines": {"type": "array", "items": {"type": "string"}},
-        "open_questions": {"type": "array", "items": {"type": "string"}},
-        "links": {"type": "array", "items": {"type": "string"}},
+        "facts": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+        "decisions": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
+        "deadlines": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
+        "open_questions": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
+        "links": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
         "importance": {"type": "integer", "minimum": 1, "maximum": 5},
         "category": {"type": "string", "enum": ["новость", "решение", "вопрос", "обсуждение", "полезное", "флуд"]},
-        "source_msg_ids": {"type": "array", "items": {"type": "integer"}},
+        "source_msg_ids": {"type": "array", "items": {"type": "integer"}, "maxItems": 3},
     },
     "required": ["topic", "gist", "facts", "decisions", "deadlines", "open_questions", "links",
                  "importance", "category", "source_msg_ids"],
@@ -285,6 +286,20 @@ TLDR_SCHEMA = {
 }
 
 
+ID_RE = re.compile(r"\s*\(?(в |из )?(сообщени[еийя]+|msg|message)?\s*#\d{3,}\)?", re.I)
+
+
+def tidy(text: str) -> str:
+    """Убирает служебные номера (#413248, «в сообщении #123») и лишние пробелы."""
+    return " ".join(ID_RE.sub("", str(text)).split()).strip(" .,;") 
+
+
+def tidy_text(text: str) -> str:
+    """Как tidy, но для длинного ответа: строки и абзацы сохраняются."""
+    out = [" ".join(ID_RE.sub("", line).split()) for line in str(text).split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
 def merge_parts(parts: list[dict], t: Thread) -> dict:
     """Склеивает JSON частей одной ветки и проверяет ссылки на сообщения."""
     ids, texts = t.ids, " ".join(m.text for m in t.msgs)
@@ -293,12 +308,12 @@ def merge_parts(parts: list[dict], t: Thread) -> dict:
     order = ["флуд", "обсуждение", "вопрос", "полезное", "новость", "решение"]
     gists = []
     for p in parts:
-        res["topic"] = res["topic"] or str(p.get("topic", "")).strip()
+        res["topic"] = res["topic"] or tidy(p.get("topic", ""))
         if p.get("gist"):
-            gists.append(str(p["gist"]).strip())
+            gists.append(tidy(p["gist"]))
         for k in ("facts", "decisions", "deadlines", "open_questions"):
             for x in p.get(k) or []:
-                x = str(x).strip()
+                x = tidy(x)
                 if x and x not in res[k]:
                     res[k].append(x)
         for u in p.get("links") or []:
@@ -315,7 +330,8 @@ def merge_parts(parts: list[dict], t: Thread) -> dict:
         for i in p.get("source_msg_ids") or []:
             if isinstance(i, int) and i in ids and i not in res["source_msg_ids"]:
                 res["source_msg_ids"].append(i)
-    res["gist"] = " ".join(gists[:2])
+    res["gist"] = " ".join(g for g in gists[:2] if g)
+    res["empty"] = not res["gist"]  # модель не вернула описание (обрыв JSON) — тему не показываем
     if not res["source_msg_ids"]:
         res["source_msg_ids"] = [t.root.id]
     res["topic"] = res["topic"] or t.snippet(50)
@@ -346,19 +362,28 @@ def rank(t: Thread, j: dict) -> tuple:
     return (-int(t.mandatory), -j["importance"], -t.score)
 
 
+def useful(t: Thread, j: dict) -> bool:
+    """По делу: обязательное (упоминание, закреп) или содержательное по оценке модели. Шутки и флуд — нет."""
+    if j.get("empty"):
+        return t.mandatory
+    if t.mandatory:
+        return True
+    if j["category"] == "флуд" or j["importance"] <= 1:
+        return False
+    return j["importance"] >= 3 or bool(j["facts"] or j["decisions"] or j["deadlines"])
+
+
 def pick_topics(mapped: list[tuple[Thread, dict]], limit: int = 8) -> list[tuple[Thread, dict]]:
-    """Темы для раздела «Темы». Категорию модели не берём на веру: маленькие модели часто ставят «флуд»
-    всему подряд. Решают обязательность, важность от модели и наш скоринг (топ-3 по сигналам — всегда)."""
-    by_score = {id(t) for t, _ in sorted(mapped, key=lambda x: -x[0].score)[:3]}
-    keep = [(t, j) for t, j in mapped
-            if t.mandatory or j["importance"] >= 3 or id(t) in by_score
-            or (j["importance"] == 2 and j["category"] != "флуд")]
+    """Темы для раздела «Темы»: только по делу, по важности."""
+    keep = [(t, j) for t, j in mapped if useful(t, j) and (t.mandatory or j["importance"] >= 3)]
     return sorted(keep, key=lambda x: rank(*x))[:limit]
 
 
 # ---------- 5. сборка дайджеста ----------
 
 def msg_link(source, msg_id: int) -> str | None:
+    if not source or not msg_id:
+        return None
     topic = source["topic_id"]
     path = f"{topic}/{msg_id}" if topic and topic != 1 else str(msg_id)
     if source["username"]:
@@ -378,7 +403,9 @@ def e(x) -> str:
 
 
 def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: list[tuple[Thread, dict]],
-           also: list[Thread], tldr: list[str]) -> str:
+           tldr: list[str], deep: dict[int, str] | None = None) -> str:
+    """deep: id(ветки) → ссылка на бота «подробнее по теме» (заголовок темы кликабельный)."""
+    deep = deep or {}
     link = lambda i: msg_link(source, i)  # noqa: E731
     lines = [f"📌 <b>{e(source['title'])}</b> · {day:%d.%m} · {raw_count} сообщ. → "
              f"{plural(len(ths), 'ветка', 'ветки', 'веток')}"]
@@ -390,25 +417,26 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
                   for m in mentions[:10]]
 
     important = pick_topics(mapped)
-    calm = not mentions and not important
-    if calm:
-        lines += ["", f"😴 Спокойный день: {plural(len(ths), 'ветка', 'ветки', 'веток')}, ничего срочного."]
+    if not mentions and not important:
+        lines += ["", "😴 Спокойный день: ничего важного по делу."]
     elif tldr:
         lines += ["", "🧭 <b>Главное</b>"] + [f"• {e(b)}" for b in tldr[:5]]
 
     if important:
         lines += ["", "🗂 <b>Темы</b>"]
         for n, (t, j) in enumerate(important, 1):
-            lines.append(f"{n}. <b>{e(j['topic'])}</b> — {e(j['gist'])}{a(link(j['source_msg_ids'][0]))}")
-            for d in j["decisions"][:3]:
+            title = f"<b>{e(j['topic'])}</b>"
+            if id(t) in deep:
+                title = f'<a href="{e(deep[id(t)])}">{title}</a>'
+            lines.append(f"{n}. {title} — {e(j['gist'])}{a(link(j['source_msg_ids'][0]))}")
+            for d in j["decisions"][:2]:
                 lines.append(f"   ✅ {e(d)}")
-            for d in j["deadlines"][:3]:
+            for d in j["deadlines"][:2]:
                 lines.append(f"   📅 {e(d)}")
             for f in j["facts"][:3]:
                 lines.append(f"   • {e(f)}")
 
-    questions = [(q, j["source_msg_ids"][0]) for t, j in important if j["importance"] >= 3 or t.mandatory
-                 for q in j["open_questions"][:2]]
+    questions = [(q, j["source_msg_ids"][0]) for t, j in important for q in j["open_questions"][:1]]
     questions = list({q.lower().strip(" ?"): (q, i) for q, i in reversed(questions)}.values())[::-1]
     if questions:
         lines += ["", "❓ <b>Открытые вопросы</b>"] + [f"• {e(q)}{a(link(i))}" for q, i in questions[:5]]
@@ -418,12 +446,17 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
                   if m.media and m.media.startswith("файл") and m.media != "файл"}.values())
     if links or files:
         lines += ["", "🔗 <b>Полезное</b>"]
-        lines += [f"• {e(u)}" for u in dict.fromkeys(links)][:8]
-        lines += [f"• [{e(f)}]{a(link(i))}" for f, i in files[:5]]
+        lines += [f"• {e(u)}" for u in dict.fromkeys(links)][:6]
+        lines += [f"• [{e(f)}]{a(link(i))}" for f, i in files[:4]]
 
-    extra = [(j["topic"], j["source_msg_ids"][0]) for t, j in mapped if (t, j) not in important]
-    extra += [(t.snippet(70), t.root.id) for t in also]
+    # одной строкой — только содержательное, что не вошло в «Темы»; шутки и флуд не показываем
+    shown = {id(t) for t, _ in important}
+    extra = [(t, j) for t, j in sorted(mapped, key=lambda x: rank(*x)) if id(t) not in shown and useful(t, j)]
     if extra:
-        lines += ["", "💬 <b>Также обсуждали</b>"]
-        lines += [f"• {e(x)}{a(link(i))}" for x, i in extra[:15]]
+        lines += ["", "💬 <b>Также по делу</b>"]
+        for t, j in extra[:10]:
+            title = e(j["topic"])
+            if id(t) in deep:
+                title = f'<a href="{e(deep[id(t)])}">{title}</a>'
+            lines.append(f"• {title}{a(link(j['source_msg_ids'][0]))}")
     return "\n".join(lines)
