@@ -1,5 +1,6 @@
 """Клиент Ollama: один запрос за раз, без thinking, явный контекст, выгрузка модели после работы."""
 import asyncio
+import contextvars
 import json
 import logging
 import re
@@ -10,6 +11,8 @@ import httpx
 from .settings import Settings
 
 log = logging.getLogger("tg_digest.llm")
+# модель для текущей задачи (пересчёт дня другой моделью); бот и прочие задачи — модель из настроек
+MODEL_OVERRIDE: contextvars.ContextVar[str | None] = contextvars.ContextVar("model_override", default=None)
 THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 
 
@@ -20,7 +23,7 @@ class LLM:
 
     async def chat(self, system: str, user: str, max_tokens: int = 1200, fmt: dict | None = None) -> str:
         payload = {
-            "model": self.s.model,
+            "model": MODEL_OVERRIDE.get() or self.s.model,
             "stream": False,
             "think": False,
             "keep_alive": self.s.keep_alive,
@@ -87,11 +90,92 @@ class LLM:
         await self.chat("Кратко перескажи переписку по-русски в 3 пунктах.", sample, max_tokens=200)
         return self.last_stats
 
+    @property
+    def base(self) -> str:
+        return self.s.ollama_url.rstrip("/")
+
     async def list_models(self) -> list[str]:
+        return [m["name"] for m in await self.models_info()]
+
+    async def models_info(self) -> list[dict]:
+        """Скачанные модели: имя, размер на диске (ГБ), квантование."""
         async with httpx.AsyncClient(timeout=10) as client:
-            r = await client.get(f"{self.s.ollama_url.rstrip('/')}/api/tags")
+            r = await client.get(f"{self.base}/api/tags")
             r.raise_for_status()
-            return [m["name"] for m in r.json().get("models", [])]
+            return [{"name": m["name"], "gb": round(m.get("size", 0) / 1e9, 1),
+                     "quant": m.get("details", {}).get("quantization_level", "")}
+                    for m in r.json().get("models", [])]
+
+    async def loaded(self) -> list[dict]:
+        """Модели, загруженные сейчас в память: имя и сколько занимают (ГБ)."""
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.get(f"{self.base}/api/ps")
+            r.raise_for_status()
+            return [{"name": m["name"], "gb": round(m.get("size", 0) / 1e9, 1)} for m in r.json().get("models", [])]
+
+    async def pull(self, name: str, progress: dict) -> None:
+        """Скачивание модели в Ollama с прогрессом: progress обновляется по ходу (status, completed, total)."""
+        progress.update(name=name, status="запуск", completed=0, total=0, done=False, error="")
+        async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=15)) as client:
+            async with client.stream("POST", f"{self.base}/api/pull", json={"model": name, "stream": True}) as r:
+                if r.status_code != 200:
+                    progress.update(error=f"Ollama {r.status_code}: {(await r.aread())[:200]!r}", done=True)
+                    return
+                async for line in r.aiter_lines():
+                    if not line.strip():
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if ev.get("error"):
+                        progress.update(error=str(ev["error"])[:300], done=True)
+                        return
+                    progress["status"] = ev.get("status", progress["status"])
+                    if ev.get("total"):
+                        progress["total"] = ev["total"]
+                        progress["completed"] = ev.get("completed", 0)
+        progress.update(done=True, status="готово" if progress.get("status") == "success" else progress["status"])
+
+    async def raw_chat(self, model: str, system: str, user: str, fmt: dict | None, max_tokens: int) -> dict:
+        """Один запрос без обработки ответа — для проверки модели (видно поле thinking и сырой текст)."""
+        payload = {"model": model, "stream": False, "think": False, "keep_alive": self.s.keep_alive,
+                   "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                   "options": {"num_ctx": self.s.num_ctx, "num_thread": self.s.num_thread,
+                               "num_predict": max_tokens, "temperature": 0.2}}
+        if fmt:
+            payload["format"] = fmt
+        t0 = time.monotonic()
+        async with httpx.AsyncClient(timeout=httpx.Timeout(3600, connect=15)) as client:
+            r = await client.post(f"{self.base}/api/chat", json=payload)
+        if r.status_code != 200:
+            raise RuntimeError(f"Ollama {r.status_code}: {r.text[:300]}")
+        data = r.json()
+        data["_stats"] = _stats(data, time.monotonic() - t0)
+        return data
+
+
+def mem_available_gb() -> float | None:
+    """Свободная память всего компьютера (контейнер видит /proc/meminfo хоста)."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return round(int(line.split()[1]) / 1024 / 1024, 1)
+    except OSError:
+        pass
+    return None
+
+
+def mem_total_gb() -> float | None:
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return round(int(line.split()[1]) / 1024 / 1024, 1)
+    except OSError:
+        pass
+    return None
 
 
 def strip_thinking(text: str) -> str:

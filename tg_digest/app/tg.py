@@ -1,5 +1,6 @@
 """Telegram от имени аккаунта пользователя (Telethon). Только чтение + пометка прочитанным."""
 import asyncio
+import json
 import logging
 import os
 from datetime import datetime, timezone
@@ -14,6 +15,22 @@ log = logging.getLogger("tg_digest.tg")
 
 SESSION_PATH = os.path.join(DATA_DIR, "telegram")  # Telethon добавит .session
 PAUSE_BETWEEN_CHATS = 3  # секунды, чтобы не частить запросами
+
+
+def link_preview(m) -> str | None:
+    """Предпросмотр ссылки, который Telegram сам подтягивает к сообщению: заголовок и описание страницы.
+    Исходный URL сохраняется как есть; на сам сайт мы не ходим."""
+    media = getattr(m, "media", None)
+    if not isinstance(media, types.MessageMediaWebPage):
+        return None
+    wp = media.webpage
+    if not isinstance(wp, types.WebPage):
+        return None  # предпросмотр ещё не готов или пустой
+    url = wp.url or ""
+    domain = (wp.display_url or url).split("//")[-1].split("/")[0].removeprefix("www.")
+    data = {"url": url, "title": (wp.title or "").strip()[:200], "description": (wp.description or "").strip()[:300],
+            "site": (wp.site_name or "").strip()[:60], "domain": domain}
+    return json.dumps(data, ensure_ascii=False) if data["title"] or data["description"] else None
 
 
 def media_label(m) -> str | None:
@@ -176,6 +193,7 @@ class Telegram:
                 reply_to=reply_to, text=text, topic_id=topic, fwd=int(m.fwd_from is not None),
                 media=media, reactions=reactions, replies=m.replies.replies if m.replies else 0,
                 views=m.views, pinned=int(bool(getattr(m, "pinned", False))), edited=int(m.edit_date is not None),
+                preview=link_preview(m),
             ))
             if len(batch) >= 200:
                 db.save_messages(batch)

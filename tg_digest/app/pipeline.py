@@ -1,5 +1,6 @@
 """Обработка дня без модели: фильтр шума → ветки → скоринг → отбор; сборка текста дайджеста."""
 import html
+import json
 import math
 import re
 from dataclasses import dataclass, field
@@ -39,6 +40,7 @@ class Msg:
     pinned: bool
     topic: int | None
     dup: int = 1           # сколько одинаковых сообщений склеено
+    preview: dict | None = None  # предпросмотр ссылки из Telegram: url, title, description, site, domain
 
 
 @dataclass
@@ -86,6 +88,13 @@ def short(text: str, limit: int) -> str:
 
 # ---------- 1. фильтр шума ----------
 
+def _preview(raw) -> dict | None:
+    try:
+        return json.loads(raw) if raw else None
+    except (TypeError, ValueError):
+        return None
+
+
 def to_msgs(rows, tz) -> list[Msg]:
     out = []
     for r in rows:
@@ -101,6 +110,7 @@ def to_msgs(rows, tz) -> list[Msg]:
             replies=r["replies"] if "replies" in keys else 0,
             pinned=bool(r["pinned"]) if "pinned" in keys else False,
             topic=r["topic_id"] if "topic_id" in keys else None,
+            preview=_preview(r["preview"]) if "preview" in keys else None,
         ))
     return out
 
@@ -238,6 +248,8 @@ def thread_lines(t: Thread) -> list[str]:
         body = m.text.replace("\n", " ")
         if m.media:
             body = f"[{m.media}] {body}".strip()
+        if m.preview and m.preview.get("title"):
+            body += f" [ссылка: {m.preview['title'][:120]}]"
         out.append(f"#{m.id} {m.dt:%H:%M} {m.author}{' ' + ' '.join(extra) if extra else ''}: {body}")
     return out
 
@@ -313,6 +325,39 @@ def tidy_text(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
+# пустые «факты», которые модель пишет, когда сказать нечего; короткие, но содержательные («цена — 50$») остаются
+JUNK_FACT_RE = re.compile(
+    r"(не указан|не уточн[её]н|не известн|неизвестн|нет данных|нет информации|информации нет"
+    r"|^(вопрос|уточнение|комментари[йи]|обсуждени[ея]|упоминани[ея]|реплика|сообщение|фото|видео)"
+    r"( [а-яё]+)?(,? (о|об|от|про|по|с|к|на|где|как|когда|что|зачем|почему) |$)"
+    r"|^(обсуждал|обсуждается|обсуждаются|обсуждали|участники обсуждают|в ветке обсуждается|в чате обсуждается)"
+    r"|^(обсуждалась|была затронута|затронута) (тема|проблема)|^задан вопрос|^вопрос остаётся открытым$)",
+    re.I)
+
+
+def _stems(text: str) -> set[str]:
+    return {w[:5] for w in re.findall(r"[a-zа-яё0-9]+", text.lower()) if len(w) > 2}
+
+
+def clean_items(items: list[str], topic: str = "") -> list[str]:
+    """Убирает пустые факты, повторы заголовка и дубли. Длина сама по себе не причина удалять."""
+    out, seen = [], set()
+    top = _stems(topic)
+    for x in items:
+        x = " ".join(str(x).split()).strip(" .;,—-")
+        if not x or JUNK_FACT_RE.search(x):
+            continue
+        st = _stems(x)
+        if top and st and st <= top:  # факт целиком из слов заголовка — ничего нового
+            continue
+        key = " ".join(sorted(st)) or x.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(x)
+    return out
+
+
 def merge_parts(parts: list[dict], t: Thread) -> dict:
     """Склеивает JSON частей одной ветки и проверяет ссылки на сообщения и URL."""
     ids, texts = t.ids, " ".join(m.text for m in t.msgs)
@@ -353,6 +398,9 @@ def merge_parts(parts: list[dict], t: Thread) -> dict:
         for i in p.get("source_msg_ids") or []:
             if isinstance(i, int) and i in ids and i not in res["source_msg_ids"]:
                 res["source_msg_ids"].append(i)
+    res["topic"] = res["topic"] or t.snippet(50)
+    res["facts"] = clean_items(res["facts"], res["topic"])
+    res["tasks"] = clean_items(res["tasks"], res["topic"])
     res["gist"] = " ".join(g for g in gists[:2] if g) or (res["facts"][0] if res["facts"] else "")
     # пусто или слишком туманно (нет ни подробной сути, ни фактов) — тему не показываем
     res["empty"] = not res["gist"] or (len(res["gist"]) < 40 and not res["facts"] and not res["decisions"])
@@ -473,6 +521,42 @@ def _host(url: str) -> str:
     return m.group(1) if m else url
 
 
+VIDEO_HOSTS = ("youtube.com", "youtu.be", "tiktok.com", "kkclip.com", "vimeo.com", "rutube.ru", "vk.com/video")
+
+
+def _kind(url: str) -> str:
+    u = url.lower()
+    if any(h in u for h in VIDEO_HOSTS) or "/reel" in u or "/shorts/" in u:
+        return "Видео"
+    if any(h in u for h in ("t.me/", "x.com/", "twitter.com/", "threads.", "instagram.com/p/", "facebook.com/")):
+        return "Пост"
+    if re.search(r"\.(jpe?g|png|webp|gif)(\?|$)", u):
+        return "Картинка"
+    if re.search(r"\.pdf(\?|$)", u):
+        return "PDF"
+    return "Ссылка"
+
+
+def _norm_url(u: str) -> str:
+    return re.sub(r"^https?://(www\.)?", "", u.strip().lower()).split("?")[0].rstrip("/")
+
+
+def link_label(url: str, msgs: list[Msg], about: str = "") -> str:
+    """Подпись ссылки: заголовок предпросмотра Telegram → его описание → подпись модели по тексту рядом →
+    нейтральное «Видео (youtube.com)». Сама ссылка не подменяется."""
+    nu = _norm_url(url)
+    for m in msgs:
+        p = m.preview
+        if p and (_norm_url(p.get("url", "")) == nu or url in (m.text or "")):
+            if p.get("title"):
+                return short(p["title"], 90)
+            if p.get("description"):
+                return short(p["description"], 90)
+    if about and about.lower() not in ("видео", "статья", "пост", "ссылка", "фото"):
+        return short(about, 90)
+    return f"{_kind(url)} ({_host(url)})"
+
+
 def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: list[tuple[Thread, dict]],
            tldr: list[str], deep: dict[int, str] | None = None, keep: set[int] | None = None,
            incomplete: str = "") -> str:
@@ -504,9 +588,9 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
             lines.append(f"   {e(j['gist'])}{a(link(j['source_msg_ids'][0]))}")
             for d in j["decisions"][:2]:
                 lines.append(f"   ✅ {e(d['text'])}{a(link(d['ids'][0]) if d['ids'] else None)}")
-            for f in j["facts"][:4]:
+            for f in clean_items(j["facts"], j["topic"])[:4]:
                 lines.append(f"   • {e(f)}")
-            for x in j["tasks"][:2]:
+            for x in clean_items(j["tasks"], j["topic"])[:2]:
                 lines.append(f"   📌 {e(x)}")
             lines.append(f"   <i>{t.size} сообщ., {plural(t.participants, 'участник', 'участника', 'участников')}</i>")
 
@@ -527,14 +611,15 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
         for ln in j["links"]:
             if ln["url"] not in seen:
                 seen.add(ln["url"])
-                useful_links.append(ln)
+                useful_links.append((ln, link_label(ln["url"], t.msgs, ln.get("about", ""))))
     files = list({m.media: (m.media, m.id) for t, _ in important + extra for m in reversed(t.msgs)
                   if m.media and m.media.startswith("файл") and m.media != "файл"}.values())
     if useful_links or files:
         lines += ["", "🔗 <b>Полезное</b>"]
-        for ln in useful_links[:8]:
-            about = ln["about"] or _host(ln["url"])
-            lines.append(f'• <a href="{e(ln["url"])}">{e(short(about, 90))}</a> <i>({e(_host(ln["url"]))})</i>')
+        for ln, label in useful_links[:8]:
+            host = _host(ln["url"])
+            tail = "" if label.endswith(f"({host})") else f" <i>({e(host)})</i>"
+            lines.append(f'• <a href="{e(ln["url"])}">{e(label)}</a>{tail}')
         lines += [f"• 📎 {e(f)}{a(link(i))}" for f, i in files[:4]]
     return "\n".join(lines)
 

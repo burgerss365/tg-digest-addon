@@ -14,7 +14,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from . import db
 from .bot import Bot
 from .digest import Digest
-from .llm import LLM
+from .llm import LLM, mem_available_gb, mem_total_gb
 from .settings import load_settings
 from .tg import Telegram
 
@@ -32,7 +32,8 @@ tg = Telegram(settings)
 llm = LLM(settings)
 digest = Digest(settings, tg, llm)
 bot = Bot(settings, tg, llm, digest)
-ui_state = {"login_step": "phone", "flash": "", "bench": None}
+ui_state = {"login_step": "phone", "flash": "", "bench": None, "pull": {}, "check": None, "checking": False}
+SUGGESTED_MODELS = ["qwen3:8b", "qwen2.5:7b-instruct", "gemma3:4b", "llama3.1:8b"]
 bg_tasks: set[asyncio.Task] = set()
 ingress_prefix: contextvars.ContextVar[str] = contextvars.ContextVar("ingress_prefix", default="")
 
@@ -128,9 +129,85 @@ def e(x) -> str:
     return html.escape(str(x))
 
 
+async def models_section() -> str:
+    """Модели Ollama: скачанные, загруженные в память, скачивание с прогрессом, проверка модели."""
+    out = ["<h2>Модели</h2><div class='card'>"]
+    try:
+        info = await llm.models_info()
+        loaded = {m["name"]: m["gb"] for m in await llm.loaded()}
+    except Exception as ex:  # noqa: BLE001
+        return f"<h2>Модели</h2><div class='card'>Ollama недоступна: {e(ex)}</div>"
+    total, avail = mem_total_gb(), mem_available_gb()
+    out.append(f"<p>Память компьютера: свободно {avail} из {total} ГБ.</p><table>"
+               "<tr><th>Модель</th><th>На диске</th><th>Сейчас в памяти</th></tr>")
+    for m in info:
+        mark = " ✅ в настройках" if m["name"] == settings.model else ""
+        mem = f"{loaded[m['name']]} ГБ" if m["name"] in loaded else "—"
+        out.append(f"<tr><td>{e(m['name'])}{mark}</td><td>{m['gb']} ГБ {e(m['quant'])}</td><td>{mem}</td></tr>")
+    out.append("</table>")
+
+    p = ui_state["pull"]
+    if p:
+        if p.get("error"):
+            line = f"❌ {e(p['name'])}: {e(p['error'])}"
+        elif p.get("done"):
+            line = f"✅ {e(p['name'])}: {e(p.get('status', ''))}"
+        else:
+            pct = f" · {p['completed'] / p['total'] * 100:.0f}% ({p['completed'] / 1e9:.1f} из {p['total'] / 1e9:.1f} ГБ)" \
+                if p.get("total") else ""
+            line = f"⏳ Скачиваю {e(p['name'])}: {e(p.get('status', ''))}{pct}"
+        out.append(f"<p>{line}</p>")
+    sugg = "".join(f"<option value='{e(x)}'>" for x in SUGGESTED_MODELS)
+    out.append("<form method='post' action='model/pull'>Скачать модель: "
+               f"<input name='name' list='sugg' placeholder='например qwen3:8b' required>"
+               f"<datalist id='sugg'>{sugg}</datalist> <button class='gray'>Скачать</button></form>")
+    if info:
+        opts = "".join(f"<option value='{e(m['name'])}'{' selected' if m['name'] != settings.model else ''}>"
+                       f"{e(m['name'])}</option>" for m in info)
+        out.append("<form method='post' action='model/check' style='margin-top:8px'>Проверить модель: "
+                   f"<select name='name'>{opts}</select> повторов "
+                   "<select name='repeats'><option>3</option><option>5</option></select> "
+                   "<button class='gray'>Проверить</button>"
+                   "<span class='muted'> — реальная ветка из базы, настоящий формат ответа: thinking, "
+                   "строгий JSON, скорость, память. Настройки не меняются.</span></form>")
+    if ui_state["checking"]:
+        out.append(f"<p>⏳ {e(digest.status)}</p>")
+    c = ui_state["check"]
+    if c:
+        out.append(f"<div style='margin-top:8px'><b>Проверка {e(c['model'])}</b>"
+                   + (f" · {e(c.get('sample', ''))}" if c.get("sample") else "") + "<br>")
+        if c.get("error"):
+            out.append(f"❌ {e(c['error'])}")
+        else:
+            out.append("<table><tr><th>#</th><th>JSON</th><th>Thinking</th><th>Генерация</th><th>Время</th>"
+                       "<th>Статус / тема</th></tr>")
+            for r in c["runs"]:
+                if r.get("error"):
+                    out.append(f"<tr><td>{r['n']}</td><td colspan='5'>❌ {e(r['error'])}</td></tr>")
+                    continue
+                js = "✅" if r.get("json") and not r.get("missing") else (
+                    f"⚠️ нет полей: {e(', '.join(r['missing']))}" if r.get("json") else f"❌ {e(r.get('raw', ''))}")
+                if r.get("cut"):
+                    js += " (обрезан по длине)"
+                out.append(f"<tr><td>{r['n']}</td><td>{js}</td><td>{'❌ есть' if r.get('thinking') else '✅ нет'}</td>"
+                           f"<td>{r.get('output_tps')} ток/с</td><td>{r.get('total_s')} с</td>"
+                           f"<td>{e(r.get('status') or '')} · {e(r.get('topic') or '')}</td></tr>")
+            out.append("</table>")
+            loaded_txt = ", ".join(f"{e(x['name'])} {x['gb']} ГБ" for x in c.get("loaded", [])) or "—"
+            out.append(f"Память: было свободно {c.get('mem_before')} ГБ, минимум во время проверки "
+                       f"{c.get('mem_min')} из {c.get('mem_total')} ГБ; модель в памяти: {loaded_txt}<br>"
+                       f"<b>{e(c.get('verdict', ''))}</b>")
+        out.append("</div>")
+    out.append("</div>")
+    return "".join(out)
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index():
+    busy_model = (ui_state["pull"] and not ui_state["pull"].get("done")) or ui_state["checking"]
     parts = [f"<!doctype html><html><head><meta charset='utf-8'><title>TG Digest</title>"
+             + ("<meta http-equiv='refresh' content='5'>" if busy_model else "")
+             +
              f"<base href='{e(ingress_prefix.get())}/'>"
              f"<style>{CSS}</style></head><body><h1>📊 TG Digest</h1>"]
     if ui_state["flash"]:
@@ -226,15 +303,24 @@ async def index():
         yesterday = (datetime.now(settings.tz).date() - timedelta(days=1)).isoformat()
         options = "".join(f"<option value='{e(c['key'])}'>{e(c['title'])}{'' if c['selected'] else ' (не выбран)'}"
                           f"</option>" for c in picked)
+        try:
+            installed = await llm.list_models()
+        except Exception:  # noqa: BLE001
+            installed = []
+        mopts = f"<option value=''>{e(settings.model)} (из настроек)</option>" + "".join(
+            f"<option value='{e(m)}'>{e(m)}</option>" for m in installed if m != settings.model)
         parts.append("<form method='post' action='run/day' style='margin-top:8px'>Дайджест за день: "
                      f"<select name='key'>{options}</select> "
                      f"<input type='date' name='day' value='{yesterday}' max='{yesterday}'> "
+                     f"модель <select name='model'>{mopts}</select> "
                      "<button class='gray'>Сделать и отправить</button></form>")
     if ui_state["bench"]:
         b = ui_state["bench"]
         parts.append(f"<div class='card'>Тест {e(settings.model)}: чтение {b.get('prompt_tps')} ток/с, "
                      f"генерация {b.get('output_tps')} ток/с, загрузка модели {b.get('load_s')} с, "
                      f"всего {b.get('total_s')} с</div>")
+
+    parts.append(await models_section())
 
     recent = db.query("SELECT kind, period_start, text, created_at FROM summaries ORDER BY id DESC LIMIT 5")
     if recent:
@@ -369,16 +455,56 @@ async def run_bench():
     return back("Тест запущен — обнови страницу через минуту")
 
 
+@app.post("/model/pull")
+async def model_pull(name: str = Form(...)):
+    name = name.strip()
+    if not re.fullmatch(r"[A-Za-z0-9._:/-]{2,80}", name):
+        return back("Неверное имя модели")
+    if ui_state["pull"] and not ui_state["pull"].get("done"):
+        return back("Уже идёт скачивание")
+    ui_state["pull"] = {"name": name, "status": "запуск", "done": False}
+
+    async def job():
+        try:
+            await llm.pull(name, ui_state["pull"])
+            digest.event(f"Модель {name}: {ui_state['pull'].get('error') or 'скачана'}")
+        except Exception as ex:  # noqa: BLE001
+            ui_state["pull"].update(error=str(ex)[:300], done=True)
+
+    spawn(job())
+    return back(f"Скачиваю {name} — страница обновляется сама")
+
+
+@app.post("/model/check")
+async def model_check(name: str = Form(...), repeats: int = Form(3)):
+    if digest.lock.locked() or ui_state["checking"]:
+        return back("Сейчас идёт обработка — проверка после неё")
+    ui_state["checking"] = True
+
+    async def job():
+        try:
+            ui_state["check"] = await digest.check_model(name, max(1, min(5, repeats)))
+        except Exception as ex:  # noqa: BLE001
+            ui_state["check"] = {"model": name, "error": str(ex)[:300], "runs": []}
+        finally:
+            ui_state["checking"] = False
+
+    spawn(job())
+    return back(f"Проверяю {name} — страница обновляется сама")
+
+
 @app.post("/run/day")
-async def run_day(key: str = Form(...), day: str = Form(...)):
+async def run_day(key: str = Form(...), day: str = Form(...), model: str = Form("")):
     if digest.lock.locked():
         return back("Сейчас идёт обработка — нажми «Остановить», дождись остановки и повтори")
     try:
         d = date.fromisoformat(day)
     except ValueError:
         return back("Неверная дата")
-    spawn(digest.run_day(key, d))
-    return back(f"Дайджест за {d:%d.%m.%Y} запущен — обнови страницу через несколько минут")
+    model = model.strip() or None
+    spawn(digest.run_day(key, d, model))
+    return back(f"Дайджест за {d:%d.%m.%Y} запущен{' моделью ' + model if model else ''} — "
+                "обнови страницу через несколько минут")
 
 
 @app.post("/run/cancel")

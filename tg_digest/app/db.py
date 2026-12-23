@@ -70,6 +70,7 @@ MESSAGE_EXTRA = {
     "views": "INTEGER",
     "pinned": "INTEGER NOT NULL DEFAULT 0",
     "edited": "INTEGER NOT NULL DEFAULT 0",
+    "preview": "TEXT",  # 0.4.1: предпросмотр ссылки из Telegram (JSON: url, title, description, site, domain)
 }
 
 
@@ -182,14 +183,14 @@ def get_source(key: str) -> sqlite3.Row | None:
 # ---------- сообщения ----------
 
 MSG_COLS = ("chat_id", "msg_id", "date_utc", "sender_id", "sender_name", "is_me", "mentioned", "reply_to",
-            "text", "topic_id", "fwd", "media", "reactions", "replies", "views", "pinned", "edited")
+            "text", "topic_id", "fwd", "media", "reactions", "replies", "views", "pinned", "edited", "preview")
 
 
 def save_messages(rows: list[dict]) -> None:
     if rows:
         executemany(
             f"INSERT OR REPLACE INTO messages({','.join(MSG_COLS)}) VALUES({','.join(':' + c for c in MSG_COLS)})",
-            rows,
+            [{"preview": None, **r} for r in rows],
         )
 
 

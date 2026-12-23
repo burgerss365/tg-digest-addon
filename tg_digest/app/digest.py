@@ -5,6 +5,7 @@
   → отбор «по делу» и склейка дублей одним сравнительным запросом → сборка по шаблону → публикация → прочитано.
 """
 import asyncio
+import json
 import logging
 import time as clock
 from collections import deque
@@ -13,7 +14,7 @@ from datetime import date, datetime, time, timedelta, timezone
 import httpx
 
 from . import db, pipeline as pl
-from .llm import LLM
+from .llm import LLM, MODEL_OVERRIDE, mem_available_gb, mem_total_gb
 from .settings import Settings
 from .tg import Telegram
 
@@ -297,7 +298,8 @@ class Digest:
         await self.post(text)
         if src["mark_read"] and max_id and not incomplete:
             await self.tg.mark_read(src["chat_id"], max_id, src["topic_id"])
-        self.event(f"«{src['title']}» {day:%d.%m}: отправлено{' (неполная)' if incomplete else ''} · "
+        model = MODEL_OVERRIDE.get() or self.s.model
+        self.event(f"«{src['title']}» {day:%d.%m}: отправлено{' (неполная)' if incomplete else ''} · {model} · "
                    f"сообщ. {st['raw']} → после фильтра {st['clean']} → веток {st['threads']} → "
                    f"подробно {st['llm']} из {st['pre']} ({st['parts']} запр.) → по делу {st['kept']} · {st['minutes']} мин")
         return True
@@ -370,14 +372,17 @@ class Digest:
             finally:
                 self.status = "ожидание"
 
-    async def run_day(self, key: str, day: date) -> None:
-        """Дайджест одного источника за выбранный день (пересчёт): скачать день и опубликовать."""
+    async def run_day(self, key: str, day: date, model: str | None = None) -> None:
+        """Дайджест одного источника за выбранный день (пересчёт): скачать день и опубликовать.
+        model — пересчитать другой моделью, не меняя настройки (для сравнения)."""
         async with self.lock:
             self.cancel_requested = False
             src = db.get_source(key)
             self._fetched = {}
+            token = MODEL_OVERRIDE.set(model) if model else None
+            label = f"пересчёт · {model}" if model and model != self.s.model else "пересчёт"
             try:
-                if not await self._publish(src, day, "пересчёт"):
+                if not await self._publish(src, day, label):
                     self.event(f"«{src['title']}» {day:%d.%m}: сообщений нет")
             except asyncio.CancelledError:
                 self.event(f"«{src['title']}» {day:%d.%m}: остановлено")
@@ -385,7 +390,96 @@ class Digest:
                 self.event(f"«{src['title']}» {day:%d.%m}: ошибка: {ex}")
                 log.exception("run_day failed")
             finally:
+                if token is not None:
+                    MODEL_OVERRIDE.reset(token)
                 self.status = "ожидание"
+
+    # ---------- проверка модели ----------
+
+    def _sample_thread(self):
+        """Реальная ветка для проверки модели: самая длинная за последний день с перепиской."""
+        for src in db.sources_with_messages():
+            row = db.query("SELECT MAX(date_utc) AS d FROM messages WHERE chat_id=?", (src["chat_id"],))
+            if not row or not row[0]["d"]:
+                continue
+            last = datetime.fromisoformat(row[0]["d"]).astimezone(self.s.tz).date()
+            for back in range(0, 30):
+                day = last - timedelta(days=back)
+                rows = db.messages_between(src["chat_id"], self.local_midnight(day).isoformat(),
+                                           self.local_midnight(day + timedelta(days=1)).isoformat(), src["topic_id"])
+                if len(rows) < 30:
+                    continue
+                ths = pl.threads(pl.clean(pl.to_msgs(rows, self.s.tz)), self.s.thread_gap_min)
+                if ths:
+                    t = max(ths, key=lambda x: x.size)
+                    return src, day, t
+        return None, None, None
+
+    async def check_model(self, model: str, repeats: int = 3) -> dict:
+        """Проверка модели на реальном формате TG Digest: thinking, строгий JSON по схеме, скорость, память.
+        Один и тот же запрос повторяется repeats раз — видно, стабилен ли результат."""
+        async with self.lock:
+            self.status = f"проверка модели {model}"
+            report = {"model": model, "runs": [], "mem_total": mem_total_gb(), "mem_min": mem_available_gb(),
+                      "mem_before": mem_available_gb(), "error": ""}
+            src, day, t = self._sample_thread()
+            if not t:
+                report["error"] = "нет скачанной переписки для проверки (нужен день хотя бы с 30 сообщениями)"
+                self.status = "ожидание"
+                return report
+            chunk = pl.chunks(pl.thread_lines(t), self.s.chunk_tokens)[0]
+            report["sample"] = f"«{src['title']}» {day:%d.%m}, ветка {t.size} сообщ."
+            user = f"Группа «{src['title']}», {day:%d.%m.%Y}.\nВетка:\n{chunk}"
+            required = set(pl.MAP_SCHEMA["required"])
+
+            stop = asyncio.Event()
+
+            async def watch_mem():
+                while not stop.is_set():
+                    m = mem_available_gb()
+                    if m is not None and (report["mem_min"] is None or m < report["mem_min"]):
+                        report["mem_min"] = m
+                    await asyncio.sleep(1)
+
+            watcher = asyncio.create_task(watch_mem())
+            try:
+                for i in range(repeats):
+                    self.status = f"проверка модели {model}: запрос {i + 1}/{repeats}"
+                    run = {"n": i + 1}
+                    try:
+                        data = await self.llm.raw_chat(model, SYSTEM_MAP, user, pl.MAP_SCHEMA, 1000)
+                    except Exception as ex:  # noqa: BLE001
+                        run["error"] = str(ex)[:200]
+                        report["runs"].append(run)
+                        continue
+                    msg = data.get("message", {})
+                    content = msg.get("content", "")
+                    run["thinking"] = bool(msg.get("thinking")) or "<think>" in content or "</think>" in content
+                    run.update(data["_stats"])
+                    run["cut"] = data.get("done_reason") == "length"
+                    try:
+                        obj = json.loads(content.strip())  # строго: без постороннего текста вокруг
+                        run["json"] = isinstance(obj, dict)
+                        run["missing"] = sorted(required - set(obj)) if isinstance(obj, dict) else []
+                        run["status"] = obj.get("status") if isinstance(obj, dict) else None
+                        run["topic"] = str(obj.get("topic", ""))[:80] if isinstance(obj, dict) else ""
+                    except ValueError:
+                        run["json"] = False
+                        run["raw"] = content[:160]
+                    report["runs"].append(run)
+                try:
+                    report["loaded"] = await self.llm.loaded()
+                except Exception:  # noqa: BLE001
+                    report["loaded"] = []
+            finally:
+                stop.set()
+                await watcher
+                self.status = "ожидание"
+            ok = [r for r in report["runs"] if r.get("json") and not r.get("missing") and not r.get("thinking")]
+            report["verdict"] = (f"{len(ok)} из {repeats} ответов — строгий JSON по схеме без thinking"
+                                 + ("" if len(ok) == repeats else " — модель НЕ прошла проверку"))
+            self.event(f"Проверка {model}: {report['verdict']}")
+            return report
 
     @property
     def backfill_paused(self) -> bool:
