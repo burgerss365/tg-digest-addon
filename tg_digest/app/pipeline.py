@@ -291,7 +291,6 @@ MAP_SCHEMA = {
                            "ids": {"type": "array", "items": {"type": "integer"}, "maxItems": 2}},
             "required": ["text", "ids"]}},
         "tasks": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
-        "facts": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
         "links": {"type": "array", "maxItems": 3, "items": {
             "type": "object",
             "properties": {"url": {"type": "string"}, "about": {"type": "string"}},
@@ -300,7 +299,7 @@ MAP_SCHEMA = {
         "category": {"type": "string", "enum": CATEGORIES},
         "source_msg_ids": {"type": "array", "items": {"type": "integer"}, "maxItems": 3},
     },
-    "required": ["topic", "status", "gist", "decisions", "tasks", "facts", "links",
+    "required": ["topic", "status", "gist", "decisions", "tasks", "links",
                  "importance", "category", "source_msg_ids"],
 }
 
@@ -382,6 +381,22 @@ def is_trivial(t: Thread) -> bool:
     return True
 
 
+JOKE_SENT_RE = re.compile(r"\b(шут|пошути|ирони|прикол|подкол|мем[аыу ]|юмор|смеш|ржут|хохм)\w*", re.I)
+
+
+def strip_jokes(text: str) -> str:
+    """Убирает из сути предложения про шутки («участники шутят, что…»): пересказ шуток — не суть по делу."""
+    parts = re.split(r"(?<=[.!?])\s+", text.strip())
+    kept = [p for p in parts if not JOKE_SENT_RE.search(p)]
+    return " ".join(kept) if kept else text
+
+
+def not_in_gist(items: list[str], gist: str) -> list[str]:
+    """Пункт, который почти дословно повторяет суть, — лишний."""
+    g = _stems(gist)
+    return [x for x in items if not (_stems(x) and len(_stems(x) & g) / len(_stems(x)) >= 0.75)]
+
+
 def _drop_fact_decisions(res: dict) -> None:
     """Решение — это договорённость, а не факт: «услуга стоит 50$» из decisions уходит в facts.
     «Решено» без единого настоящего решения превращается в «информацию»."""
@@ -454,9 +469,11 @@ def merge_parts(parts: list[dict], t: Thread) -> dict:
     _drop_fact_decisions(res)
     res["facts"] = clean_items(res["facts"], res["topic"])
     res["tasks"] = clean_items(res["tasks"], res["topic"])
-    res["gist"] = " ".join(g for g in gists[:2] if g) or (res["facts"][0] if res["facts"] else "")
+    res["gist"] = strip_jokes(" ".join(g for g in gists[:2] if g)) or (res["facts"][0] if res["facts"] else "")
     # пусто или слишком туманно (нет ни подробной сути, ни фактов) — тему не показываем
-    res["empty"] = not res["gist"] or (len(res["gist"]) < 40 and not res["facts"] and not res["decisions"])
+    # пусто или совсем туманно: суть короче 20 символов без решений и без единой цифры или имени собственного
+    res["empty"] = not res["gist"] or (len(res["gist"]) < 20 and not res["decisions"]
+                                       and not re.search(r"\d|[A-ZА-ЯЁ][a-zа-яё]+.*[A-ZА-ЯЁ]", res["gist"]))
     if not res["source_msg_ids"]:
         res["source_msg_ids"] = [t.root.id]
     res["status"] = res["status"] or "информация"
@@ -514,6 +531,17 @@ def rank(t: Thread, j: dict) -> tuple:
     return (-int(t.mandatory), kind, -j["importance"], -t.score)
 
 
+# строгий итоговый выбор тем дня (8B справляется): номера тем по делу и дубли
+KEEP_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "keep": {"type": "array", "items": {"type": "integer"}, "maxItems": 30},
+        "same": {"type": "array", "maxItems": 6,
+                 "items": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 4}},
+    },
+    "required": ["keep", "same"],
+}
+
 # мягкий предотбор: модель называет только явный мусор, всё остальное разбирается
 DROP_SCHEMA = {
     "type": "object",
@@ -534,12 +562,16 @@ def absorb(t0: Thread, j0: dict, t: Thread, j: dict) -> None:
     t0.score = max(t0.score, t.score)
 
 
+def is_flood(j: dict) -> bool:
+    """Модель сама пометила тему как флуд или поставила важность 1 (приветствия, эмоции, шутки)."""
+    return j.get("category") == "флуд" or int(j.get("importance") or 1) <= 1
+
+
 def useful(t: Thread, j: dict, keep: set[int]) -> bool:
-    """По делу: обязательное (упоминание, закреп) или выбранное моделью при сравнении тем дня.
-    Пометкам «флуд» по отдельной ветке не верим — маленькая модель ставит их и содержательным веткам."""
+    """По делу: обязательное (упоминание, закреп) или выбранное моделью при сравнении тем дня и не флуд."""
     if j.get("empty"):
         return t.mandatory
-    return t.mandatory or id(t) in keep
+    return t.mandatory or (id(t) in keep and not is_flood(j))
 
 
 def pick_topics(mapped: list[tuple[Thread, dict]], keep: set[int], limit: int = 8) -> list[tuple[Thread, dict]]:
@@ -645,13 +677,16 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
             title = f"<b>{e(j['topic'])}</b>"
             if id(t) in deep:
                 buttons.append((f"🔍 {n} · {short(j['topic'], 45)}", deep[id(t)]))
-            lines.append(f"{n}. {title} · <i>{STATUS_ICON.get(j['status'], j['status'])}</i>")
+            status = "" if j["status"] == "информация" else f" · <i>{STATUS_ICON.get(j['status'], j['status'])}</i>"
+            lines.append(f"{n}. {title}{status}")
             lines.append(f"   {e(j['gist'])}{a(link(j['source_msg_ids'][0]))}")
+            g_stems = _stems(j["gist"])
             for d in j["decisions"][:2]:
+                ds = _stems(d["text"])
+                if ds and len(ds & g_stems) / len(ds) >= 0.75 and not d["ids"]:
+                    continue  # решение уже сказано в сути, а ссылки на него нет — не повторяем
                 lines.append(f"   ✅ {e(d['text'])}{a(link(d['ids'][0]) if d['ids'] else None)}")
-            for f in clean_items(j["facts"], j["topic"])[:4]:
-                lines.append(f"   • {e(f)}")
-            for x in clean_items(j["tasks"], j["topic"])[:2]:
+            for x in not_in_gist(clean_items(j["tasks"], j["topic"]), j["gist"])[:2]:
                 lines.append(f"   📌 {e(x)}")
             lines.append(f"   <i>{t.size} сообщ., {plural(t.participants, 'участник', 'участника', 'участников')}</i>")
 

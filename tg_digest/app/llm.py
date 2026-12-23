@@ -13,6 +13,7 @@ from .settings import Settings
 log = logging.getLogger("tg_digest.llm")
 # модель для текущей задачи (пересчёт дня другой моделью); бот и прочие задачи — модель из настроек
 MODEL_OVERRIDE: contextvars.ContextVar[str | None] = contextvars.ContextVar("model_override", default=None)
+TEMP_OVERRIDE: contextvars.ContextVar[float | None] = contextvars.ContextVar("temp_override", default=None)
 THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 
 
@@ -35,7 +36,7 @@ class LLM:
                 "num_ctx": self.s.num_ctx,
                 "num_thread": self.s.num_thread,
                 "num_predict": max_tokens,
-                "temperature": 0.2,
+                "temperature": TEMP_OVERRIDE.get() if TEMP_OVERRIDE.get() is not None else 0.2,
             },
         }
         if fmt:

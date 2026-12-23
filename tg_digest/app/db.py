@@ -49,6 +49,17 @@ CREATE TABLE IF NOT EXISTS summaries (
     created_at   TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS lab_runs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    source_key TEXT NOT NULL,
+    day        TEXT NOT NULL,
+    model      TEXT NOT NULL,
+    params     TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    trace      TEXT NOT NULL,
+    minutes    REAL
+);
 CREATE TABLE IF NOT EXISTS topics (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     source_key TEXT NOT NULL,
@@ -241,6 +252,27 @@ def post_meta(message_id: int) -> dict | None:
 
 def day_topics(source_key_: str, day: str) -> list[sqlite3.Row]:
     return query("SELECT * FROM topics WHERE source_key=? AND day=? ORDER BY id", (source_key_, day))
+
+
+def save_lab_run(source_key_: str, day: str, model: str, params: dict, text: str, trace: list, minutes: float) -> int:
+    with _lock:
+        c = conn()
+        cur = c.execute("INSERT INTO lab_runs(created_at,source_key,day,model,params,text,trace,minutes) "
+                        "VALUES(?,?,?,?,?,?,?,?)",
+                        (now_iso(), source_key_, day, model, json.dumps(params, ensure_ascii=False), text,
+                         json.dumps(trace, ensure_ascii=False), minutes))
+        c.commit()
+        return cur.lastrowid
+
+
+def lab_runs(limit: int = 30) -> list[sqlite3.Row]:
+    return query("SELECT id,created_at,source_key,day,model,params,text,minutes FROM lab_runs ORDER BY id DESC LIMIT ?",
+                 (limit,))
+
+
+def lab_run(run_id: int) -> sqlite3.Row | None:
+    rows = query("SELECT * FROM lab_runs WHERE id=?", (run_id,))
+    return rows[0] if rows else None
 
 
 def has_summary(source_key_: str, day: str) -> bool:

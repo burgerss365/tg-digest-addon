@@ -11,9 +11,9 @@ import uvicorn
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
-from . import db
+from . import db, pipeline as pl
 from .bot import Bot
-from .digest import Digest
+from .digest import LAB_KEYS, Digest
 from .llm import LLM, mem_available_gb, mem_total_gb
 from .settings import load_settings
 from .tg import Telegram
@@ -32,7 +32,8 @@ tg = Telegram(settings)
 llm = LLM(settings)
 digest = Digest(settings, tg, llm)
 bot = Bot(settings, tg, llm, digest)
-ui_state = {"login_step": "phone", "flash": "", "bench": None, "pull": {}, "check": None, "checking": False}
+ui_state = {"login_step": "phone", "flash": "", "bench": None, "pull": {}, "check": None, "checking": False,
+            "asks": [], "asking": False}
 SUGGESTED_MODELS = ["qwen3:8b", "qwen2.5:7b-instruct", "gemma3:4b", "llama3.1:8b"]
 bg_tasks: set[asyncio.Task] = set()
 ingress_prefix: contextvars.ContextVar[str] = contextvars.ContextVar("ingress_prefix", default="")
@@ -202,9 +203,235 @@ async def models_section() -> str:
     return "".join(out)
 
 
+# ---------- лаборатория ----------
+
+def checklist(key: str, day: str) -> list[dict]:
+    """Чек-лист дня: «+ слова | описание» — должно быть в сводке, «- слова | описание» — не должно.
+    Слова через запятую — нужны все; варианты одного слова — через «/». Сравнение по началу слова."""
+    out = []
+    for line in (db.kv_get(f"lab_check:{key}:{day}", "") or "").splitlines():
+        line = line.strip()
+        if not line or line[0] not in "+-":
+            continue
+        words, _, note = line[1:].partition("|")
+        groups = [[v.strip().lower() for v in w.split("/") if v.strip()] for w in words.split(",") if w.strip()]
+        out.append({"want": line[0] == "+", "groups": groups, "note": note.strip() or words.strip()})
+    return out
+
+
+def check_text(items: list[dict], text: str) -> list[tuple[dict, bool]]:
+    low = re.sub(r"<[^>]+>", " ", text).lower()
+
+    def has(variants):
+        return any(v[:6] in low if len(v) > 6 else v in low for v in variants)
+
+    return [(it, all(has(g) for g in it["groups"]) == it["want"]) for it in items]
+
+
+def lab_section() -> str:
+    srcs = list(db.sources_with_messages()) if tg.authorized else []
+    if not srcs:
+        return ""
+    yesterday = (datetime.now(settings.tz).date() - timedelta(days=1)).isoformat()
+    sopts = "".join(f"<option value='{e(c['key'])}'>{e(c['title'])}</option>" for c in srcs)
+    params = db.kv_get("lab_params", "{}") or "{}"
+    out = ["<h2>Лаборатория</h2><div class='card'>",
+           "<p class='muted'>Пробные прогоны: сводка считается как обычно, но в канал не уходит и прочитанным не "
+           "помечает. Экспериментальные настройки действуют только здесь.</p>",
+           "<form method='post' action='lab/run'>Прогон: "
+           f"<select name='key'>{sopts}</select> <input type='date' name='day' value='{yesterday}' max='{yesterday}'> "
+           "модель <input name='model' size='14' placeholder='из настроек'> повторов "
+           "<select name='repeats'><option>1</option><option>2</option><option>3</option></select> "
+           "<button class='gray'>Запустить</button></form>",
+           "<form method='post' action='lab/params' style='margin-top:8px'>Экспериментальные настройки (JSON; ключи: "
+           f"{e(', '.join(LAB_KEYS))}):<br>"
+           f"<textarea name='params' rows='3' style='width:100%'>{e(params)}</textarea>"
+           "<button class='gray'>Сохранить настройки</button> <a href='lab/defaults' target='_blank'>инструкции по умолчанию</a></form>",
+           "<form method='post' action='lab/check' style='margin-top:8px'>Чек-лист дня: "
+           f"<select name='key'>{sopts}</select> <input type='date' name='day' value='{yesterday}' max='{yesterday}'><br>"
+           "<textarea name='items' rows='3' style='width:100%' placeholder='+ ксяоми/xiaomi, malek | марка у Malek&#10;"
+           "- прицеп | розыгрыш с прицепом'></textarea><button class='gray'>Сохранить чек-лист</button></form>"]
+    runs = db.lab_runs(20)
+    if runs:
+        out.append("<table style='margin-top:8px'><tr><th>#</th><th>Когда</th><th>День</th><th>Модель</th>"
+                   "<th>Мин</th><th>Чек-лист</th><th>Настройки</th></tr>")
+        for r in runs:
+            res = check_text(checklist(r["source_key"], r["day"]), r["text"])
+            score = f"{sum(ok for _, ok in res)}/{len(res)}" if res else "—"
+            out.append(f"<tr><td><a href='lab/run/{r['id']}' target='_blank'>{r['id']}</a></td>"
+                       f"<td>{e(r['created_at'][11:16])}</td><td>{e(r['day'])}</td><td>{e(r['model'])}</td>"
+                       f"<td>{r['minutes']}</td><td>{score}</td><td class='muted'>{e(r['params'][:60])}</td></tr>")
+        out.append("</table>")
+    out.append("</div>")
+    return "".join(out)
+
+
+@app.post("/lab/run")
+async def lab_run(key: str = Form(...), day: str = Form(...), model: str = Form(""), repeats: int = Form(1)):
+    if digest.lock.locked():
+        return back("Сейчас идёт обработка — дождись окончания")
+    try:
+        d = date.fromisoformat(day)
+    except ValueError:
+        return back("Неверная дата")
+    spawn(digest.run_lab(key, d, model.strip() or None, max(1, min(3, repeats))))
+    return back("Пробный прогон запущен — результаты появятся в «Лаборатории»")
+
+
+@app.post("/lab/params")
+async def lab_params(params: str = Form("")):
+    import json as _json
+    try:
+        data = _json.loads(params or "{}")
+        assert isinstance(data, dict)
+    except Exception:  # noqa: BLE001
+        return back("Настройки — это JSON-объект, например {\"max_segment\": 15}")
+    db.kv_set("lab_params", _json.dumps(data, ensure_ascii=False))
+    return back("Экспериментальные настройки сохранены")
+
+
+@app.post("/lab/check")
+async def lab_check(key: str = Form(...), day: str = Form(...), items: str = Form("")):
+    db.kv_set(f"lab_check:{key}:{day}", items)
+    return back(f"Чек-лист за {day} сохранён: пунктов {len(checklist(key, day))}")
+
+
+@app.get("/lab/check", response_class=PlainTextResponse)
+async def lab_check_get(key: str, day: str):
+    return db.kv_get(f"lab_check:{key}:{day}", "") or ""
+
+
+@app.get("/tools/asks", response_class=PlainTextResponse)
+async def tools_asks():
+    """Ответы с вкладки «Проверка» текстом (новые сверху)."""
+    out = [("⏳ думаю…" if ui_state["asking"] else "готово")]
+    for a in reversed(ui_state["asks"]):
+        out.append(f"\n❓ {a['q']} ({a['where']}, {a.get('min')} мин)\n" + re.sub(r"<[^>]+>", "", a["answer"]))
+    return "\n".join(out)
+
+
+@app.get("/lab/defaults", response_class=PlainTextResponse)
+async def lab_defaults():
+    from . import digest as dg
+    return (f"=== map_prompt ===\n{dg.SYSTEM_MAP}\n\n=== pre_prompt ===\n{dg.SYSTEM_PRE}\n\n"
+            f"=== select_prompt ===\n{dg.SYSTEM_SELECT}\n\nthread_gap_min={settings.thread_gap_min}, max_segment=25, "
+            f"temperature=0.2, map_tokens=1000")
+
+
+@app.get("/lab/run/{run_id}", response_class=PlainTextResponse)
+async def lab_run_view(run_id: int):
+    import json as _json
+    r = db.lab_run(run_id)
+    if not r:
+        return PlainTextResponse("Прогон не найден", status_code=404)
+    res = check_text(checklist(r["source_key"], r["day"]), r["text"])
+    out = [f"Прогон #{r['id']} · {r['created_at']} · {r['day']} · {r['model']} · {r['minutes']} мин",
+           f"Настройки: {r['params']}", ""]
+    if res:
+        out.append(f"Чек-лист: {sum(ok for _, ok in res)}/{len(res)}")
+        out += [f"  {'✅' if ok else '❌'} {'есть' if it['want'] else 'нет'}: {it['note']}" for it, ok in res]
+        out.append("")
+    out += ["=== Сводка ===", re.sub(r"<[^>]+>", "", r["text"]), "", "=== Трассировка ==="]
+    for st in _json.loads(r["trace"]):
+        out.append(_json.dumps(st, ensure_ascii=False))
+    return "\n".join(out)
+
+
+def tools_section() -> str:
+    """Проверка без Telegram: переписка дня как есть и вопросы боту — ответ на странице, в канал ничего не уходит."""
+    srcs = list(db.sources_with_messages()) if tg.authorized else []
+    if not srcs:
+        return ""
+    yesterday = (datetime.now(settings.tz).date() - timedelta(days=1)).isoformat()
+    sopts = "".join(f"<option value='{e(c['key'])}'>{e(c['title'])}</option>" for c in srcs)
+    out = ["<h2>Проверка</h2><div class='card'>",
+           "<form method='get' action='tools/day' target='_blank'>Переписка за день (как есть, только чтение): "
+           f"<select name='key'>{sopts}</select> <input type='date' name='day' value='{yesterday}' max='{yesterday}'> "
+           "<button class='gray'>Открыть</button></form>",
+           "<form method='post' action='tools/ask' style='margin-top:8px'>Вопрос: "
+           f"<select name='key'>{sopts}</select> <input type='date' name='day' value='{yesterday}' max='{yesterday}'> "
+           "<select name='mode'><option value='day'>по темам дня</option><option value='search'>поиск за 30 дней</option>"
+           "<option value='topic'>по теме №</option></select> <input name='topic' size='4' placeholder='id темы'> "
+           "<br><textarea name='q' rows='3' style='width:100%' placeholder='вопрос; несколько вопросов — каждый с новой строки' required></textarea>"
+           "<button class='gray'>Спросить</button>"
+           "<span class='muted'> — ответ появится здесь, в канал ничего не отправляется</span></form>"]
+    if ui_state["asking"]:
+        out.append("<p>⏳ Думаю…</p>")
+    for a in reversed(ui_state["asks"][-15:]):
+        out.append(f"<div style='margin-top:8px'><b>❓ {e(a['q'])}</b> <span class='muted'>({e(a['where'])}, "
+                   f"{a.get('min', '?')} мин)</span><br>{a['answer'].replace(chr(10), '<br>')}</div>")
+    out.append("</div>")
+    return "".join(out)
+
+
+@app.get("/tools/day", response_class=PlainTextResponse)
+async def tools_day(key: str, day: str):
+    """Переписка источника за день как есть: время, автор, ответ на, текст, медиа, заголовок ссылки. Темы дня с id."""
+    src = db.get_source(key)
+    try:
+        d = date.fromisoformat(day)
+    except ValueError:
+        return PlainTextResponse("Неверная дата", status_code=400)
+    if not src:
+        return PlainTextResponse("Источник не найден", status_code=404)
+    rows = db.messages_between(src["chat_id"], digest.local_midnight(d).isoformat(),
+                               digest.local_midnight(d + timedelta(days=1)).isoformat(), src["topic_id"])
+    out = [f"{src['title']} · {d:%d.%m.%Y} · сообщений: {len(rows)}", ""]
+    topics = db.day_topics(key, d.isoformat())
+    if topics:
+        out.append("Темы дня (id для вопроса «по теме №»):")
+        out += [f"  {t['id']}: {t['title']}" for t in topics]
+        out.append("")
+    for m in pl.to_msgs(rows, settings.tz):
+        extra = []
+        if m.reply_to:
+            extra.append(f"↩#{m.reply_to}")
+        if m.media:
+            extra.append(f"[{m.media}]")
+        if m.preview and m.preview.get("title"):
+            extra.append(f"[ссылка: {m.preview['title'][:100]}]")
+        out.append(f"#{m.id} {m.dt:%H:%M} {m.author}{' ' + ' '.join(extra) if extra else ''}: {m.text}")
+    return "\n".join(out)
+
+
+@app.post("/tools/ask")
+async def tools_ask(key: str = Form(...), day: str = Form(""), mode: str = Form("day"), topic: str = Form(""),
+                    q: str = Form(...)):
+    if ui_state["asking"]:
+        return back("Уже думаю над прошлым вопросом")
+    questions = [x.strip()[:500] for x in q.splitlines() if x.strip()][:15]
+    ui_state["asking"] = True
+
+    async def job():
+        import time as _t
+        where = {"day": f"по темам {day}", "search": "поиск за 30 дней", "topic": f"тема {topic}"}.get(mode, mode)
+        try:
+            for one in questions:
+                t0 = _t.monotonic()
+                try:
+                    if mode == "topic" and topic.strip().isdigit():
+                        tp = db.get_topic(int(topic))
+                        answer = await bot.topic_answer(tp, one, []) if tp else "Тема не найдена"
+                    elif mode == "search":
+                        answer = await bot.search_answer(one)
+                    else:
+                        answer = await bot.day_answer(key, day, one)
+                except Exception as ex:  # noqa: BLE001
+                    answer = f"Ошибка: {e(ex)}"
+                ui_state["asks"].append({"q": one, "where": where, "answer": answer,
+                                         "min": round((_t.monotonic() - t0) / 60, 1)})
+                ui_state["asks"] = ui_state["asks"][-30:]
+                digest.event(f"Проверка: вопрос ({where}) «{one[:50]}» — {ui_state['asks'][-1]['min']} мин")
+        finally:
+            ui_state["asking"] = False
+
+    spawn(job())
+    return back("Вопрос принят — ответ появится в разделе «Проверка», страница обновляется сама")
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    busy_model = (ui_state["pull"] and not ui_state["pull"].get("done")) or ui_state["checking"]
+    busy_model = (ui_state["pull"] and not ui_state["pull"].get("done")) or ui_state["checking"] or ui_state["asking"]
     parts = [f"<!doctype html><html><head><meta charset='utf-8'><title>TG Digest</title>"
              + ("<meta http-equiv='refresh' content='5'>" if busy_model else "")
              +
@@ -321,6 +548,8 @@ async def index():
                      f"всего {b.get('total_s')} с</div>")
 
     parts.append(await models_section())
+    parts.append(tools_section())
+    parts.append(lab_section())
 
     recent = db.query("SELECT kind, period_start, text, created_at FROM summaries ORDER BY id DESC LIMIT 5")
     if recent:

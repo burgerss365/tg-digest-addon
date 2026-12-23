@@ -12,6 +12,7 @@ import html
 import json
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -41,6 +42,8 @@ SYSTEM_QA = """Ты отвечаешь на вопрос пользовател�
 - если ответа в сообщениях нет — прямо скажи «в переписке этого нет» и ничего не придумывай;
 - если в сообщениях несколько версий или мнений — перечисли их с авторами, сам не выбирай;
 - если вопрос про итог или решение — ищи последнее подтверждённое решение, а не первое предложение;
+- ответ может быть сказан косвенно: «моя ксяоми лагает» значит, что у автора Xiaomi и она лагает. Такие ответы
+  давай, указывая, кто это написал. «В переписке этого нет» — только если ни прямо, ни косвенно ответа нет;
 - имена, числа, модели и цены — дословно.
 В тексте номера сообщений не ставь. Последней строкой напиши: ИСТОЧНИКИ: и 1–3 номера (#…) сообщений,
 на которых основан ответ (если ответа нет — не пиши эту строку)."""
@@ -63,7 +66,8 @@ def sources_tail(refs: list[str]) -> str:
 
 
 STOP_WORDS = {"что", "как", "где", "когда", "почему", "какой", "какая", "какие", "который", "это", "или", "для",
-              "про", "есть", "был", "была", "были", "будет", "можно", "нужно", "ли", "the", "and", "чем", "кто"}
+              "про", "есть", "был", "была", "были", "будет", "можно", "нужно", "ли", "the", "and", "чем", "кто",
+              "какая", "какой", "какие", "каком", "сколько", "почему", "зачем", "чья", "чей", "чьи", "итоге"}
 
 
 class Bot:
@@ -211,19 +215,35 @@ class Bot:
         src = db.get_source(key)
         if not topics or not src:
             return await self.search_answer(question)
-        ids = sorted({i for t in topics for i in json.loads(t["msg_ids"])})
-        rows = db.messages_by_ids(src["chat_id"], ids)
+        # весь день целиком в модель не влезает, а сжатие теряет детали («моя ксяоми»). Поэтому сначала берём
+        # темы, где встречаются слова вопроса, целиком; остальные — только если останется место
+        words = query_words(question)
+        scored = []
+        for t in topics:
+            rows_t = db.messages_by_ids(src["chat_id"], json.loads(t["msg_ids"]))
+            text_t = (t["title"] + " " + t["gist"] + " " + " ".join(r["text"] or "" for r in rows_t)).lower()
+            hits = sum(text_t.count(w) for w in words)
+            scored.append((hits, t, rows_t))
+        scored.sort(key=lambda x: -x[0])
+        budget, picked = max(self.s.chunk_tokens * 2, 4000) * 3, []  # в символах, ≈ токены × 3
+        for hits, t, rows_t in scored:
+            size = sum(len(r["text"] or "") + 40 for r in rows_t)
+            if picked and (budget - size < 0 or (hits == 0 and scored[0][0] > 0)):
+                continue
+            picked.append(rows_t)
+            budget -= size
+        rows = sorted((r for rs in picked for r in rs), key=lambda r: r["msg_id"])
+        ids = [r["msg_id"] for r in rows]
         lines = pl.thread_lines(pl.Thread(pl.to_msgs(rows, self.s.tz))) if rows else []
         if not lines:
             return "Сообщения этого дня уже удалены из базы."
-        context = await self.fit(lines, f"Группа «{src['title']}», {day}, все темы дня.")
+        context = await self.fit(lines, f"Группа «{src['title']}», {day}, темы дня, подходящие к вопросу.")
         raw, got = split_sources(await self.llm.chat(SYSTEM_QA, f"{context}\n\nВопрос: {question}", 700))
         known = set(ids)
         return pl.e(pl.tidy_text(raw)) + sources_tail([pl.msg_link(src, i) for i in got if i in known][:3])
 
     async def search_answer(self, question: str) -> str:
-        words = [w for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{3,}", question.lower()) if w not in STOP_WORDS]
-        words = [w[:-2] if len(w) > 6 else w for w in words][:8]  # грубая «основа» слова: окончания не мешают
+        words = query_words(question)
         sources = db.sources_with_messages()
         since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
         rows = db.search_messages(list({s["chat_id"] for s in sources}), words, since)
@@ -321,12 +341,15 @@ class Bot:
         await self.call(client, "answerCallbackQuery", callback_query_id=cq["id"],
                         text="Готовлю подробности — 2–4 минуты, ответ придёт в канал")
         reply_to = msg.get("message_id")
+        t0 = time.monotonic()
         try:
             wait_id = await self.channel_wait(client, reply_to, f"⏳ <b>{pl.e(topic['title'])}</b> — готовлю подробности…")
             card = await self.detail_text(topic)
             await self.channel_finish(client, wait_id, reply_to, card + "\n\n<i>Вопрос по теме — ответом на эту карточку.</i>",
                                       {"topic": topic["id"]})
+            self.digest.event(f"Канал: подробности «{topic['title'][:50]}» — {(time.monotonic() - t0) / 60:.1f} мин")
         except Exception as ex:  # noqa: BLE001
+            self.digest.event(f"Канал: подробности «{topic['title'][:50]}» — ошибка: {str(ex)[:120]}")
             log.exception("channel button")
             await self.channel_reply(client, reply_to, f"Не получилось: {html.escape(str(ex))[:300]}")
 
@@ -341,6 +364,8 @@ class Bot:
         target = (post.get("reply_to_message") or {}).get("message_id")
         meta = db.post_meta(target) if target else None
         mid = post["message_id"]
+        t0 = time.monotonic()
+        kind = "по теме" if meta and meta.get("topic") else "по дню" if meta and meta.get("key") else "поиск"
         try:
             wait_id = await self.channel_wait(client, mid, "⏳ Думаю… (на NUC 1–3 минуты)")
             if meta and meta.get("topic"):
@@ -355,7 +380,9 @@ class Bot:
                 answer = await self.search_answer(text)
                 out_meta = None
             await self.channel_finish(client, wait_id, mid, answer, out_meta)
+            self.digest.event(f"Канал: вопрос {kind} «{text[:50]}» — ответ за {(time.monotonic() - t0) / 60:.1f} мин")
         except Exception as ex:  # noqa: BLE001
+            self.digest.event(f"Канал: вопрос {kind} «{text[:50]}» — ошибка: {str(ex)[:120]}")
             log.exception("channel question")
             await self.channel_reply(client, mid, f"Не получилось: {html.escape(str(ex))[:300]}")
 
@@ -387,6 +414,12 @@ HELP = ("Я присылаю подробности по темам из дай�
         "или на карточку темы.\n"
         "• Без выбранной темы любой вопрос — поиск по переписке выбранных чатов за 30 дней.\n"
         "• /topics — последние темы, /reset — выйти из темы, /search &lt;вопрос&gt; — поиск.")
+
+
+def query_words(question: str) -> list[str]:
+    """Слова вопроса для поиска: без служебных, с грубой «основой» (окончания не мешают)."""
+    words = [w for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{3,}", question.lower()) if w not in STOP_WORDS]
+    return [w[:-2] if len(w) > 6 else w[:5] if len(w) > 5 else w for w in words][:8]
 
 
 def json_first(raw: str) -> int:
