@@ -381,6 +381,17 @@ SELECT_SCHEMA = {
     "required": ["keep", "same"],
 }
 
+# мягкий предотбор: модель называет только явный мусор, всё остальное разбирается
+DROP_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "drop": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
+        "same": {"type": "array", "maxItems": 6,
+                 "items": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 4}},
+    },
+    "required": ["drop", "same"],
+}
+
 
 def absorb(t0: Thread, j0: dict, t: Thread, j: dict) -> None:
     """Вливает тему (t, j) в (t0, j0): одна тема из нескольких веток."""

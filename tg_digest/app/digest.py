@@ -53,12 +53,12 @@ SYSTEM_SELECT = """Ниже список тем за день из Telegram-гр
 Верни строго JSON по схеме: keep — номера выбранных тем, same — группы дублей."""
 
 SYSTEM_PRE = """Ниже ветки обсуждений за день из Telegram-группы «{title}» — у каждой номер и короткий отрывок.
-Отбери номера веток ПО ДЕЛУ: новости, опыт эксплуатации, цены, покупка и продажа, технические вопросы и ответы,
-сервис, зарядка, правила и штрафы, сроки, решения, полезные советы. НЕ бери шутки, мемы, приколы, иронию,
-оффтоп, приветствия, «оцените фото», просьбы скинуть фото или видео, перепалки.
-Если по отрывку непонятно, но похоже на дело — бери: лишнее отсеется позже.
+Назови номера веток, которые ТОЧНО не по делу: целиком шутка, мем, прикол, перепалка, приветствия,
+«оцените фото», просьба скинуть фото или видео, оффтоп без отношения к теме группы.
+Если в ветке есть хоть что-то полезное — вопрос, опыт, цена, модель, сервис, правила, новость, совет —
+её НЕ называй, даже если там есть шутки. Сомневаешься — не называй.
 Найди ДУБЛИ — разные номера про один и тот же предмет и одно обсуждение — и верни группами в same, например [[2,4]].
-Верни строго JSON по схеме: keep — номера веток по делу, same — группы дублей (или [])."""
+Верни строго JSON по схеме: drop — номера веток точно не по делу (или []), same — группы дублей (или [])."""
 
 SYSTEM_TLDR ="""Ниже темы дня из Telegram-группы. Составь 3–5 самых важных пунктов дня для читателя, по-русски, коротко,
 каждый пункт — одно предложение с конкретикой (числа, даты, названия дословно). Только по делу: шутки и болтовню пропускай.
@@ -116,28 +116,31 @@ class Digest:
                                   for n, t in enumerate(detailed, 1))
             try:
                 res = await self.llm.chat_json(SYSTEM_PRE.replace("{title}", src["title"]), listing,
-                                               pl.SELECT_SCHEMA, 200)
+                                               pl.DROP_SCHEMA, 200)
             except Exception as e:  # предотбор — только ускорение; при сбое разбираем всё
                 log.warning("предотбор не удался: %s", e)
                 res = {}
-            nums = {n for n in (res.get("keep") or []) if isinstance(n, int) and 1 <= n <= len(detailed)}
-            if nums:
-                gone = set()
-                for group in res.get("same") or []:
-                    idx = [n for n in group if isinstance(n, int) and 1 <= n <= len(detailed) and n not in gone]
-                    if len(idx) < 2:
-                        continue
-                    base = detailed[idx[0] - 1]
-                    for n in idx[1:]:
-                        pl.join_threads(base, detailed[n - 1])
-                        if n in nums:
-                            nums.add(idx[0])
-                        gone.add(n)
-                n_pre_dups = len(gone)
-                detailed = [t for n, t in enumerate(detailed, 1)
-                            if n not in gone and (n in nums or t.mandatory)]
-            log.info("предотбор: выбрано %s из %s, склеено %s, мелких %s",
-                     len(detailed), n_selected - n_small, n_pre_dups, n_small)
+            drop = {n for n in (res.get("drop") or []) if isinstance(n, int) and 1 <= n <= len(detailed)}
+            if len(drop) > len(detailed) * 0.6:  # выкинуть почти всё — подозрительно, разбираем всё
+                log.warning("предотбор хотел выкинуть %s из %s — игнорирую", len(drop), len(detailed))
+                drop = set()
+            gone = set()
+            for group in res.get("same") or []:
+                idx = [n for n in group if isinstance(n, int) and 1 <= n <= len(detailed) and n not in gone]
+                if len(idx) < 2:
+                    continue
+                base = detailed[idx[0] - 1]
+                for n in idx[1:]:
+                    pl.join_threads(base, detailed[n - 1])
+                    if n not in drop:
+                        drop.discard(idx[0])  # склеенная ветка живёт, если хоть одна часть по делу
+                    gone.add(n)
+            n_pre_dups = len(gone)
+            n_dropped = len(drop - gone)
+            detailed = [t for n, t in enumerate(detailed, 1)
+                        if n not in gone and (n not in drop or t.mandatory)]
+            log.info("предотбор: оставлено %s из %s, выкинуто %s, склеено %s, мелких %s",
+                     len(detailed), n_selected - n_small, n_dropped, n_pre_dups, n_small)
 
         mapped, parts_total = [], 0
         for i, t in enumerate(detailed, 1):
