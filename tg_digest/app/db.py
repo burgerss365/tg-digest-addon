@@ -1,5 +1,6 @@
 """SQLite: источники (чаты и темы), сообщения, сводки, служебные значения."""
 import os
+import json
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -223,6 +224,23 @@ def save_summary(source_key_: str, kind: str, start: str, end: str, text: str) -
     # колонка chat_id в summaries исторически INTEGER; ключ источника кладём в kind
     execute("INSERT INTO summaries(chat_id,kind,period_start,period_end,text,created_at) VALUES(?,?,?,?,?,?)",
             (0, f"{kind}:{source_key_}", start, end, text, now_iso()))
+
+
+def remember_post(message_id: int, meta: dict) -> None:
+    """Что лежит в сообщении канала: сводка (key, day) или карточка темы (topic) — для ответов на reply."""
+    kv_set(f"post:{message_id}", json.dumps(meta, ensure_ascii=False))
+
+
+def post_meta(message_id: int) -> dict | None:
+    raw = kv_get(f"post:{message_id}")
+    try:
+        return json.loads(raw) if raw else None
+    except ValueError:
+        return None
+
+
+def day_topics(source_key_: str, day: str) -> list[sqlite3.Row]:
+    return query("SELECT * FROM topics WHERE source_key=? AND day=? ORDER BY id", (source_key_, day))
 
 
 def has_summary(source_key_: str, day: str) -> bool:

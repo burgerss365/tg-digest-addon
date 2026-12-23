@@ -190,17 +190,16 @@ class Digest:
         tldr: list[str] = []  # раздел «Главное» убран по просьбе пользователя
 
         # темы по делу сохраняем: по ссылке из заголовка бот пришлёт подробности и ответит на вопросы
-        deep = {}
+        deep = {}  # id(ветки) → id сохранённой темы: кнопка «🔍 подробнее» под сводкой
         for t, j in mapped:
             if pl.useful(t, j, keep):
-                tid = db.save_topic(src["key"], src["chat_id"], day.isoformat(), j["topic"], j["gist"],
-                                    sorted(t.ids))
-                if self.bot_username:
-                    deep[id(t)] = f"https://t.me/{self.bot_username}?start=t{tid}"
+                deep[id(t)] = db.save_topic(src["key"], src["chat_id"], day.isoformat(), j["topic"], j["gist"],
+                                            sorted(t.ids))
 
-        text = pl.render(src, datetime.combine(day, time(0)), len(rows), ths, mapped, tldr, deep, keep, incomplete)
+        text, buttons = pl.render(src, datetime.combine(day, time(0)), len(rows), ths, mapped, tldr, deep, keep,
+                                  incomplete)
         stats = dict(raw=len(rows), clean=len(msgs), threads=len(ths), pre=n_selected, llm=len(detailed),
-                     parts=parts_total, kept=len(keep), incomplete=incomplete,
+                     parts=parts_total, kept=len(keep), incomplete=incomplete, buttons=buttons,
                      minutes=round((clock.monotonic() - t0) / 60, 1))
         return text, max_id, stats
 
@@ -225,8 +224,11 @@ class Digest:
 
     # ---------- публикация ----------
 
-    async def post(self, text: str) -> None:
-        """HTML-сообщение в канал; длинное делится по разделам (пустым строкам), а не обрезается."""
+    async def post(self, text: str, buttons: list[tuple[str, int]] | None = None,
+                   meta: dict | None = None) -> list[int]:
+        """HTML-сообщение в канал; длинное делится по разделам (пустым строкам), а не обрезается.
+        buttons — (подпись, id темы): кнопки «подробнее» под последней частью. meta запоминается для каждой
+        части, чтобы бот понимал, на что ты ответил в канале. → id отправленных сообщений."""
         if not self.s.bot_ready:
             raise RuntimeError("не заданы bot_token / channel_id в конфигурации")
         parts, cur = [], ""
@@ -245,10 +247,14 @@ class Digest:
             cur += block + "\n\n"
         if cur.strip():
             parts.append(cur)
+        ids: list[int] = []
         async with httpx.AsyncClient(timeout=30) as client:
-            for part in parts:
+            for n, part in enumerate(parts, 1):
                 body = {"chat_id": self.s.channel_id, "text": part.strip(), "parse_mode": "HTML",
                         "link_preview_options": {"is_disabled": True}}
+                if buttons and n == len(parts):
+                    body["reply_markup"] = {"inline_keyboard": [
+                        [{"text": label[:60], "callback_data": f"t{tid}"}] for label, tid in buttons[:40]]}
                 for attempt in range(6):  # Wi-Fi/сеть иногда рвётся — повторяем только эту часть
                     try:
                         r = await client.post(
@@ -271,7 +277,13 @@ class Digest:
                     break
                 if r.status_code != 200:
                     raise RuntimeError(f"бот не смог отправить сообщение: {r.text[:200]}")
+                mid = r.json().get("result", {}).get("message_id")
+                if mid:
+                    ids.append(mid)
+                    if meta:
+                        db.remember_post(mid, meta)
                 await asyncio.sleep(1)
+        return ids
 
     async def _refetch_day(self, src, day: date) -> str:
         """Перечитать день из Telegram перед сводкой (правки и новые сообщения).
@@ -300,7 +312,7 @@ class Digest:
         if label:
             text = text.replace("\n", f" · {label}\n", 1)
         db.save_summary(src["key"], "daily", day.isoformat(), day.isoformat(), text)
-        await self.post(text)
+        await self.post(text, st.get("buttons"), {"key": src["key"], "day": day.isoformat()})
         if src["mark_read"] and max_id and not incomplete:
             await self.tg.mark_read(src["chat_id"], max_id, src["topic_id"])
         model = MODEL_OVERRIDE.get() or self.s.model

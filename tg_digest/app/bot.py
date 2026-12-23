@@ -105,11 +105,11 @@ class Bot:
                 return
             offset = int(db.kv_get("bot_offset", "0") or 0)
             self.status = f"работает (@{self.username})"
-            self.digest.event(f"Бот @{self.username}: жду вопросов в личке")
+            self.digest.event(f"Бот @{self.username}: жду вопросов в канале и в личке")
             while True:
                 try:
                     updates = await self.call(client, "getUpdates", offset=offset, timeout=50,
-                                              allowed_updates=["message"])
+                                              allowed_updates=["message", "channel_post", "callback_query"])
                 except Exception as ex:  # noqa: BLE001
                     msg = str(ex)
                     if "409" in msg:
@@ -127,6 +127,12 @@ class Bot:
                     m = u.get("message")
                     if m and m.get("text"):
                         asyncio.create_task(self.handle(client, m))
+                    cp = u.get("channel_post")
+                    if cp and cp.get("text"):
+                        asyncio.create_task(self.handle_channel(client, cp))
+                    cq = u.get("callback_query")
+                    if cq:
+                        asyncio.create_task(self.handle_button(client, cq))
 
     # ---------- обработка ----------
 
@@ -173,56 +179,56 @@ class Bot:
         lines = pl.thread_lines(pl.Thread(msgs)) if msgs else []
         return lines, src
 
-    async def topic_detail(self, client, chat_id: int, topic_id: int) -> None:
-        topic = db.get_topic(topic_id)
-        if not topic:
-            await self.send(client, chat_id, "Тема не найдена (возможно, старые сообщения уже удалены).")
-            return
-        self.current[chat_id] = topic_id
-        self.history[chat_id] = []
+    # ---------- ответы (общие для канала и лички) ----------
+
+    async def detail_text(self, topic) -> str:
+        """Карточка темы: хронология, итог, источники — по исходным сообщениям."""
         lines, src = self.topic_lines(topic)
         if not lines:
-            await self.send(client, chat_id, "Сообщения этой темы уже удалены из базы.")
-            return
-        await self.typing(client, chat_id, f"⏳ <b>{pl.e(topic['title'])}</b> — готовлю подробности, "
-                                           f"на NUC это 1–3 минуты…")
+            return "Сообщения этой темы уже удалены из базы."
         context = await self.fit(lines, f"Группа «{src['title'] if src else ''}», {topic['day']}, тема «{topic['title']}».")
         raw, ids = split_sources(await self.llm.chat(SYSTEM_DETAIL, context, 1100))
-        answer = pl.tidy_text(raw)
         known = set(json.loads(topic["msg_ids"]))
         link = pl.msg_link(src, json_first(topic["msg_ids"])) if src else None
         tail = sources_tail([pl.msg_link(src, i) for i in ids if i in known][:4]) if src else ""
-        await self.send(client, chat_id, f"🔍 <b>{pl.e(topic['title'])}</b> · {topic['day'][8:10]}.{topic['day'][5:7]}"
-                                         f"{pl.a(link, 'к обсуждению →')}\n\n{pl.e(answer)}{tail}\n\n"
-                                         f"<i>Задай вопрос по этой теме сообщением. /reset — выйти из темы.</i>")
+        return (f"🔍 <b>{pl.e(topic['title'])}</b> · {topic['day'][8:10]}.{topic['day'][5:7]}"
+                f"{pl.a(link, 'к обсуждению →')}\n\n{pl.e(pl.tidy_text(raw))}{tail}")
 
-    async def ask_topic(self, client, chat_id: int, question: str) -> None:
-        topic = db.get_topic(self.current[chat_id])
+    async def topic_answer(self, topic, question: str, hist: list[tuple[str, str]]) -> str:
         lines, src = self.topic_lines(topic)
-        await self.typing(client, chat_id, "⏳ Думаю…")
-        hist = "\n".join(f"Вопрос: {q}\nОтвет: {a}" for q, a in self.history.get(chat_id, [])[-3:])
         context = await self.fit(lines, f"Тема «{topic['title']}».")
-        user = f"{context}\n\n{('Предыдущие вопросы:' + chr(10) + hist + chr(10) + chr(10)) if hist else ''}Вопрос: {question}"
+        h = "\n".join(f"Вопрос: {q}\nОтвет: {a}" for q, a in hist[-3:])
+        user = f"{context}\n\n{('Предыдущие вопросы:' + chr(10) + h + chr(10) + chr(10)) if h else ''}Вопрос: {question}"
         raw, ids = split_sources(await self.llm.chat(SYSTEM_QA, user, 700))
         answer = pl.tidy_text(raw)
+        hist.append((question, answer))
         known = set(json.loads(topic["msg_ids"]))
-        self.history.setdefault(chat_id, []).append((question, answer))
-        tail = sources_tail([pl.msg_link(src, i) for i in ids if i in known][:3]) if src else ""
-        await self.send(client, chat_id, pl.e(answer) + tail)
+        return pl.e(answer) + (sources_tail([pl.msg_link(src, i) for i in ids if i in known][:3]) if src else "")
 
-    async def search(self, client, chat_id: int, question: str) -> None:
-        if not question:
-            await self.send(client, chat_id, "Напиши вопрос, например: <i>/search зимний запас хода Atto 3</i>")
-            return
+    async def day_answer(self, key: str, day: str, question: str) -> str:
+        """Вопрос ответом на сводку: ищем по всем темам этого дня этого чата."""
+        topics = db.day_topics(key, day)
+        src = db.get_source(key)
+        if not topics or not src:
+            return await self.search_answer(question)
+        ids = sorted({i for t in topics for i in json.loads(t["msg_ids"])})
+        rows = db.messages_by_ids(src["chat_id"], ids)
+        lines = pl.thread_lines(pl.Thread(pl.to_msgs(rows, self.s.tz))) if rows else []
+        if not lines:
+            return "Сообщения этого дня уже удалены из базы."
+        context = await self.fit(lines, f"Группа «{src['title']}», {day}, все темы дня.")
+        raw, got = split_sources(await self.llm.chat(SYSTEM_QA, f"{context}\n\nВопрос: {question}", 700))
+        known = set(ids)
+        return pl.e(pl.tidy_text(raw)) + sources_tail([pl.msg_link(src, i) for i in got if i in known][:3])
+
+    async def search_answer(self, question: str) -> str:
         words = [w for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{3,}", question.lower()) if w not in STOP_WORDS]
         words = [w[:-2] if len(w) > 6 else w for w in words][:8]  # грубая «основа» слова: окончания не мешают
         sources = db.sources_with_messages()
         since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
         rows = db.search_messages(list({s["chat_id"] for s in sources}), words, since)
         if not rows:
-            await self.send(client, chat_id, "В переписке за 30 дней ничего похожего не нашёл.")
-            return
-        await self.typing(client, chat_id, f"⏳ Нашёл {len(rows)} сообщений, собираю ответ…")
+            return "В переписке за 30 дней ничего похожего не нашёл."
         by_chat = {s["chat_id"]: s for s in sources if not s["topic_id"]}
         rows = sorted(rows, key=lambda r: r["date_utc"])
         lines = [f"#{r['msg_id']} [{datetime.fromisoformat(r['date_utc']).astimezone(self.s.tz):%d.%m %H:%M}] "
@@ -234,7 +240,124 @@ class Bot:
         if not ids and "этого нет" not in answer.lower():  # модель не назвала источники — самые подходящие сообщения
             ids = [r["msg_id"] for r in sorted(rows, key=lambda r: -r["hits"])[:3]]
         refs = [pl.msg_link(by_chat.get(chat_of[i]), i) for i in ids if i in chat_of and by_chat.get(chat_of[i])][:3]
-        await self.send(client, chat_id, pl.e(answer) + sources_tail(refs))
+        return pl.e(answer) + sources_tail(refs)
+
+    # ---------- личка (как раньше) ----------
+
+    async def topic_detail(self, client, chat_id: int, topic_id: int) -> None:
+        topic = db.get_topic(topic_id)
+        if not topic:
+            await self.send(client, chat_id, "Тема не найдена (возможно, старые сообщения уже удалены).")
+            return
+        self.current[chat_id] = topic_id
+        self.history[chat_id] = []
+        await self.typing(client, chat_id, f"⏳ <b>{pl.e(topic['title'])}</b> — готовлю подробности, "
+                                           f"на NUC это 2–4 минуты…")
+        card = await self.detail_text(topic)
+        await self.send(client, chat_id, card + "\n\n<i>Задай вопрос по этой теме сообщением. /reset — выйти из темы.</i>")
+
+    async def ask_topic(self, client, chat_id: int, question: str) -> None:
+        topic = db.get_topic(self.current[chat_id])
+        await self.typing(client, chat_id, "⏳ Думаю…")
+        await self.send(client, chat_id, await self.topic_answer(topic, question, self.history.setdefault(chat_id, [])))
+
+    async def search(self, client, chat_id: int, question: str) -> None:
+        if not question:
+            await self.send(client, chat_id, "Напиши вопрос, например: <i>/search зимний запас хода Atto 3</i>")
+            return
+        await self.typing(client, chat_id, "⏳ Ищу в переписке…")
+        await self.send(client, chat_id, await self.search_answer(question))
+
+    # ---------- канал: кнопки «🔍» и вопросы ответом (reply) ----------
+
+    def is_my_channel(self, chat: dict) -> bool:
+        return str(chat.get("id")) == str(self.s.channel_id).strip()
+
+    async def channel_reply(self, client, reply_to: int, text: str, meta: dict | None = None) -> list[int]:
+        ids = []
+        for n, part in enumerate(split(text)):
+            res = await self.call(client, "sendMessage", chat_id=self.s.channel_id, text=part, parse_mode="HTML",
+                                  link_preview_options={"is_disabled": True},
+                                  reply_parameters={"message_id": reply_to, "allow_sending_without_reply": True})
+            ids.append(res["message_id"])
+            if meta:
+                db.remember_post(res["message_id"], meta)
+        return ids
+
+    async def channel_wait(self, client, reply_to: int, note: str) -> int:
+        res = await self.call(client, "sendMessage", chat_id=self.s.channel_id, text=note, parse_mode="HTML",
+                              reply_parameters={"message_id": reply_to, "allow_sending_without_reply": True})
+        return res["message_id"]
+
+    async def channel_finish(self, client, wait_id: int, reply_to: int, text: str, meta: dict | None) -> None:
+        """Заменяет «⏳ готовлю…» на ответ; длинный ответ — остаток следующими сообщениями."""
+        parts = split(text)
+        try:
+            await self.call(client, "editMessageText", chat_id=self.s.channel_id, message_id=wait_id, text=parts[0],
+                            parse_mode="HTML", link_preview_options={"is_disabled": True})
+        except Exception:  # noqa: BLE001 — не вышло отредактировать: отправим целиком новым сообщением
+            await self.channel_reply(client, reply_to, text, meta)
+            return
+        if meta:
+            db.remember_post(wait_id, meta)
+        for part in parts[1:]:
+            await self.channel_reply(client, reply_to, part, meta)
+
+    async def handle_button(self, client, cq: dict) -> None:
+        """Кнопка «🔍» под сводкой: карточка темы приходит в канал ответом на сводку."""
+        data, user = cq.get("data", ""), cq.get("from", {}).get("id")
+        msg = cq.get("message") or {}
+        if not self.tg.me_id or user != self.tg.me_id:
+            await self.call(client, "answerCallbackQuery", callback_query_id=cq["id"],
+                            text="Это личный дайджест — кнопки работают только у владельца.")
+            return
+        if not (data.startswith("t") and data[1:].isdigit()):
+            await self.call(client, "answerCallbackQuery", callback_query_id=cq["id"])
+            return
+        topic = db.get_topic(int(data[1:]))
+        if not topic:
+            await self.call(client, "answerCallbackQuery", callback_query_id=cq["id"], text="Тема не найдена")
+            return
+        await self.call(client, "answerCallbackQuery", callback_query_id=cq["id"],
+                        text="Готовлю подробности — 2–4 минуты, ответ придёт в канал")
+        reply_to = msg.get("message_id")
+        try:
+            wait_id = await self.channel_wait(client, reply_to, f"⏳ <b>{pl.e(topic['title'])}</b> — готовлю подробности…")
+            card = await self.detail_text(topic)
+            await self.channel_finish(client, wait_id, reply_to, card + "\n\n<i>Вопрос по теме — ответом на эту карточку.</i>",
+                                      {"topic": topic["id"]})
+        except Exception as ex:  # noqa: BLE001
+            log.exception("channel button")
+            await self.channel_reply(client, reply_to, f"Не получилось: {html.escape(str(ex))[:300]}")
+
+    async def handle_channel(self, client, post: dict) -> None:
+        """Твоё сообщение в канале. Ответ (reply) на карточку темы — вопрос по теме; на сводку — по темам дня;
+        без reply — поиск по переписке за 30 дней. Писать в приватный канал могут только его админы."""
+        if not self.is_my_channel(post.get("chat", {})) or post.get("via_bot"):
+            return
+        text = post["text"].strip()
+        if text.startswith("/"):
+            return
+        target = (post.get("reply_to_message") or {}).get("message_id")
+        meta = db.post_meta(target) if target else None
+        mid = post["message_id"]
+        try:
+            wait_id = await self.channel_wait(client, mid, "⏳ Думаю… (на NUC 1–3 минуты)")
+            if meta and meta.get("topic"):
+                topic = db.get_topic(int(meta["topic"]))
+                hist = self.history.setdefault(-int(meta["topic"]), [])
+                answer = await self.topic_answer(topic, text, hist) if topic else await self.search_answer(text)
+                out_meta = {"topic": meta["topic"]}  # на ответ тоже можно ответить — продолжение по той же теме
+            elif meta and meta.get("key"):
+                answer = await self.day_answer(meta["key"], meta["day"], text)
+                out_meta = {"key": meta["key"], "day": meta["day"]}
+            else:
+                answer = await self.search_answer(text)
+                out_meta = None
+            await self.channel_finish(client, wait_id, mid, answer, out_meta)
+        except Exception as ex:  # noqa: BLE001
+            log.exception("channel question")
+            await self.channel_reply(client, mid, f"Не получилось: {html.escape(str(ex))[:300]}")
 
     async def list_topics(self, client, chat_id: int) -> None:
         topics = db.recent_topics(15)
@@ -260,7 +383,8 @@ class Bot:
 
 
 HELP = ("Я присылаю подробности по темам из дайджеста и отвечаю на вопросы.\n\n"
-        "• Нажми на заголовок темы в дайджесте — пришлю подробное саммари, дальше спрашивай по теме.\n"
+        "• Удобнее прямо в канале: кнопка 🔍 под сводкой — подробности темы; вопрос — ответом (reply) на сводку "
+        "или на карточку темы.\n"
         "• Без выбранной темы любой вопрос — поиск по переписке выбранных чатов за 30 дней.\n"
         "• /topics — последние темы, /reset — выйти из темы, /search &lt;вопрос&gt; — поиск.")
 

@@ -619,8 +619,8 @@ def link_label(url: str, msgs: list[Msg], about: str = "") -> str:
 
 def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: list[tuple[Thread, dict]],
            tldr: list[str], deep: dict[int, str] | None = None, keep: set[int] | None = None,
-           incomplete: str = "") -> str:
-    """deep: id(ветки) → ссылка на бота «подробнее по теме» (заголовок темы кликабельный)."""
+           incomplete: str = "") -> tuple[str, list[tuple[str, int]]]:
+    """deep: id(ветки) → id сохранённой темы. → (текст, кнопки «🔍 подробнее» под сводкой: (подпись, id темы))."""
     deep, keep = deep or {}, keep or set()
     link = lambda i: msg_link(source, i)  # noqa: E731
     lines = [f"📌 <b>{e(source['title'])}</b> · {day:%d.%m} · {raw_count} сообщ. → "
@@ -635,6 +635,7 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
                   for m in mentions[:10]]
 
     important = pick_topics(mapped, keep)
+    buttons: list[tuple[str, int]] = []
     if not mentions and not important:
         lines += ["", "😴 Спокойный день: ничего важного по делу."]
 
@@ -643,7 +644,7 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
         for n, (t, j) in enumerate(important, 1):
             title = f"<b>{e(j['topic'])}</b>"
             if id(t) in deep:
-                title = f'<a href="{e(deep[id(t)])}">{title}</a>'
+                buttons.append((f"🔍 {n} · {short(j['topic'], 45)}", deep[id(t)]))
             lines.append(f"{n}. {title} · <i>{STATUS_ICON.get(j['status'], j['status'])}</i>")
             lines.append(f"   {e(j['gist'])}{a(link(j['source_msg_ids'][0]))}")
             for d in j["decisions"][:2]:
@@ -659,11 +660,10 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
     extra = [(t, j) for t, j in sorted(mapped, key=lambda x: rank(*x)) if id(t) not in shown and useful(t, j, keep)]
     if extra:
         lines += ["", "💬 <b>Также по делу</b>"]
-        for t, j in extra:
-            title = e(j["topic"])
+        for n, (t, j) in enumerate(extra, len(important) + 1):
             if id(t) in deep:
-                title = f'<a href="{e(deep[id(t)])}">{title}</a>'
-            lines.append(f"• {title}{a(link(j['source_msg_ids'][0]))}")
+                buttons.append((f"🔍 {n} · {short(j['topic'], 45)}", deep[id(t)]))
+            lines.append(f"{n}. {e(j['topic'])}{a(link(j['source_msg_ids'][0]))}")
 
     # «Полезное»: ссылки из тем по делу — с подписью, что за ссылкой
     seen, labels, useful_links = set(), set(), []
@@ -686,7 +686,9 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
             tail = "" if label.endswith(f"({host})") else f" <i>({e(host)})</i>"
             lines.append(f'• <a href="{e(ln["url"])}">{e(label)}</a>{tail}')
         lines += [f"• 📎 {e(f)}{a(link(i))}" for f, i in files[:4]]
-    return "\n".join(lines)
+    if buttons:
+        lines += ["", "<i>🔍 — подробности темы. Вопрос — ответом (reply) на эту сводку или на карточку темы.</i>"]
+    return "\n".join(lines), buttons
 
 
 # ---------- 2б. быстрый предотбор до подробного разбора ----------
