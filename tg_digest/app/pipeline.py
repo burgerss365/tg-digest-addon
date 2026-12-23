@@ -331,17 +331,24 @@ JUNK_FACT_RE = re.compile(
     r"|^(вопрос|уточнение|комментари[йи]|обсуждени[ея]|упоминани[ея]|реплика|сообщение|фото|видео)"
     r"( [а-яё]+)?(,? (о|об|от|про|по|с|к|на|где|как|когда|что|зачем|почему) |$)"
     r"|^(обсуждал|обсуждается|обсуждаются|обсуждали|участники обсуждают|в ветке обсуждается|в чате обсуждается)"
-    r"|^(обсуждалась|была затронута|затронута) (тема|проблема)|^задан вопрос|^вопрос остаётся открытым$)",
+    r"|^(обсуждалась|была затронута|затронута) (тема|проблема)|^задан вопрос|^вопрос остаётся открытым$"
+    r"|^(упоминается|упоминаются|упомянут[аоы]?|затрагивается)\b"
+    r"|^(ветка|тема|обсуждение|разговор) (относится|посвящена|касается|связана)"
+    r"|^в (ветке|чате|обсуждении) (упоминается|говорится|идёт речь|речь идёт)|^речь (идёт|шла) о\b"
+    r"|^ссылка на\b|^https?://"
+    r"|^(автор|пользователь|участник)( сообщени[яй])?( \S+)? (поделил(ся|ась)|прислал|отправил|скинул) "
+    r"(фото|видео|ссылк|картинк|скриншот))",
     re.I)
 
 
 def _stems(text: str) -> set[str]:
-    return {w[:5] for w in re.findall(r"[a-zа-яё0-9]+", text.lower()) if len(w) > 2}
+    """Основы слов для сравнения; числа считаются всегда — «50$» и «цена 50$» про одно и то же."""
+    return {w[:5] for w in re.findall(r"[a-zа-яё0-9]+", text.lower()) if len(w) > 2 or w.isdigit()}
 
 
 def clean_items(items: list[str], topic: str = "") -> list[str]:
     """Убирает пустые факты, повторы заголовка и дубли. Длина сама по себе не причина удалять."""
-    out, seen = [], set()
+    out, seen = [], []
     top = _stems(topic)
     for x in items:
         x = " ".join(str(x).split()).strip(" .;,—-")
@@ -350,12 +357,56 @@ def clean_items(items: list[str], topic: str = "") -> list[str]:
         st = _stems(x)
         if top and st and st <= top:  # факт целиком из слов заголовка — ничего нового
             continue
-        key = " ".join(sorted(st)) or x.lower()
-        if key in seen:
+        dup = next((i for i, prev in enumerate(seen) if st and _overlap(st, prev) >= 0.75), None)
+        if dup is not None:  # почти повтор — оставляем более полную формулировку
+            if len(x) > len(out[dup]):
+                out[dup], seen[dup] = x, st
             continue
-        seen.add(key)
+        seen.append(st)
         out.append(x)
     return out
+
+
+def is_trivial(t: Thread) -> bool:
+    """Одна-две реплики одного человека без ссылки, вопроса, чисел и файлов — почти всегда шутка или реплика
+    в пустоту. Такую ветку не отдаём модели. «Когда привезут? — В пятницу» остаётся: там вопрос и два человека.
+    Число само по себе пользы не доказывает — ветка с числом просто идёт к модели, и та решает."""
+    if t.mandatory or len(t.msgs) > 2 or t.participants > 1:
+        return False
+    for m in t.msgs:
+        text = m.text or ""
+        if URL_RE.search(text) or m.preview or "?" in text or re.search(r"\d", text):
+            return False
+        if m.media and (m.media.startswith("файл") or m.media.startswith("опрос")):
+            return False
+    return True
+
+
+def _drop_fact_decisions(res: dict) -> None:
+    """Решение — это договорённость, а не факт: «услуга стоит 50$» из decisions уходит в facts.
+    «Решено» без единого настоящего решения превращается в «информацию»."""
+    keep = []
+    for d in res["decisions"]:
+        st = _stems(d["text"])
+        same_as_fact = any(st and _overlap(st, _stems(f)) >= 0.75 for f in res["facts"])
+        if same_as_fact:
+            continue
+        if not DECISION_RE.search(d["text"]):
+            if all(d["text"] != f for f in res["facts"]):
+                res["facts"].append(d["text"])
+            continue
+        keep.append(d)
+    res["decisions"] = keep
+    if res["status"] == "решено" and not keep:
+        res["status"] = "информация"
+
+
+# признаки договорённости: без них «решение» — просто факт или ответ на вопрос
+DECISION_RE = re.compile(
+    r"(договорил|решил|решено|согласовал|согласил|утвердил|утверждён|выбрал|выбран|берём|берем|возьм|"
+    r"покупа[ею]м|купим|закаж|заказал|сделаем|делаем|оставля|отказал|отменил|перенес|перенос|назначил|назначен|"
+    r"примем|приняли|принято|будем|итог|в итоге|сошлись|остановил|отправ|поручил|ответствен)",
+    re.I)
 
 
 def merge_parts(parts: list[dict], t: Thread) -> dict:
@@ -399,6 +450,8 @@ def merge_parts(parts: list[dict], t: Thread) -> dict:
             if isinstance(i, int) and i in ids and i not in res["source_msg_ids"]:
                 res["source_msg_ids"].append(i)
     res["topic"] = res["topic"] or t.snippet(50)
+    res["status"] = res["status"] or "информация"
+    _drop_fact_decisions(res)
     res["facts"] = clean_items(res["facts"], res["topic"])
     res["tasks"] = clean_items(res["tasks"], res["topic"])
     res["gist"] = " ".join(g for g in gists[:2] if g) or (res["facts"][0] if res["facts"] else "")
@@ -541,6 +594,9 @@ def _norm_url(u: str) -> str:
     return re.sub(r"^https?://(www\.)?", "", u.strip().lower()).split("?")[0].rstrip("/")
 
 
+AUTHOR_TITLE_RE = re.compile(r"( on (X|Twitter|Threads|Instagram|Facebook|TikTok)$|^\S.* in .+$|^@\w+$|\(@\w+\))", re.I)
+
+
 def link_label(url: str, msgs: list[Msg], about: str = "") -> str:
     """Подпись ссылки: заголовок предпросмотра Telegram → его описание → подпись модели по тексту рядом →
     нейтральное «Видео (youtube.com)». Сама ссылка не подменяется."""
@@ -548,10 +604,14 @@ def link_label(url: str, msgs: list[Msg], about: str = "") -> str:
     for m in msgs:
         p = m.preview
         if p and (_norm_url(p.get("url", "")) == nu or url in (m.text or "")):
-            if p.get("title"):
-                return short(p["title"], 90)
-            if p.get("description"):
-                return short(p["description"], 90)
+            title, desc = p.get("title", ""), p.get("description", "")
+            # у постов X/Threads/Instagram/Telegram заголовок — это имя автора, суть — в описании
+            if desc and AUTHOR_TITLE_RE.search(title):
+                return short(desc, 90)
+            if title:
+                return short(title, 90)
+            if desc:
+                return short(desc, 90)
     if about and about.lower() not in ("видео", "статья", "пост", "ссылка", "фото"):
         return short(about, 90)
     return f"{_kind(url)} ({_host(url)})"
@@ -606,12 +666,17 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
             lines.append(f"• {title}{a(link(j['source_msg_ids'][0]))}")
 
     # «Полезное»: ссылки из тем по делу — с подписью, что за ссылкой
-    seen, useful_links = set(), []
+    seen, labels, useful_links = set(), set(), []
     for t, j in important + extra:
         for ln in j["links"]:
-            if ln["url"] not in seen:
-                seen.add(ln["url"])
-                useful_links.append((ln, link_label(ln["url"], t.msgs, ln.get("about", ""))))
+            if ln["url"] in seen:
+                continue
+            seen.add(ln["url"])
+            label = link_label(ln["url"], t.msgs, ln.get("about", ""))
+            if label.lower() in labels and not label.endswith(")"):
+                continue  # одно и то же видео по двум разным адресам
+            labels.add(label.lower())
+            useful_links.append((ln, label))
     files = list({m.media: (m.media, m.id) for t, _ in important + extra for m in reversed(t.msgs)
                   if m.media and m.media.startswith("файл") and m.media != "файл"}.values())
     if useful_links or files:
