@@ -168,6 +168,12 @@ def selected_sources() -> list[sqlite3.Row]:
     return query("SELECT * FROM sources WHERE selected=1 ORDER BY title COLLATE NOCASE, key")
 
 
+def sources_with_messages() -> list[sqlite3.Row]:
+    """Выбранные источники и те, по которым уже есть скачанные сообщения (для ручного пересчёта дня)."""
+    return query("SELECT * FROM sources WHERE selected=1 OR chat_id IN (SELECT DISTINCT chat_id FROM messages) "
+                 "ORDER BY selected DESC, title")
+
+
 def get_source(key: str) -> sqlite3.Row | None:
     rows = query("SELECT * FROM sources WHERE key=?", (key,))
     return rows[0] if rows else None
@@ -216,6 +222,16 @@ def save_summary(source_key_: str, kind: str, start: str, end: str, text: str) -
     # колонка chat_id в summaries исторически INTEGER; ключ источника кладём в kind
     execute("INSERT INTO summaries(chat_id,kind,period_start,period_end,text,created_at) VALUES(?,?,?,?,?,?)",
             (0, f"{kind}:{source_key_}", start, end, text, now_iso()))
+
+
+def has_summary(source_key_: str, day: str) -> bool:
+    """Уже отправлялась ли сводка источника за этот день (ежедневная, первая или пересчёт)."""
+    return bool(query("SELECT 1 FROM summaries WHERE kind=? AND period_start=? LIMIT 1",
+                      (f"daily:{source_key_}", day)))
+
+
+def delete_summaries(source_key_: str) -> None:
+    execute("DELETE FROM summaries WHERE kind=?", (f"daily:{source_key_}",))
 
 
 # ---------- темы дайджеста (для «подробнее» и вопросов в боте) ----------

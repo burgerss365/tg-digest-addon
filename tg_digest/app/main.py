@@ -63,8 +63,8 @@ async def scheduler() -> None:
         nxt = next_run_time()
         await asyncio.sleep(max(1, (nxt - datetime.now(settings.tz)).total_seconds()))
         if tg.authorized:
+            await digest.run_daily()  # сначала свежая сводка за вчера, потом история догоняет
             await digest.run_pending_backfills()
-            await digest.run_daily()
 
 
 @asynccontextmanager
@@ -202,8 +202,9 @@ async def index():
                     f"<td>{first}</td></tr>")
             parts.append("</table><button>Сохранить</button></form>")
             parts.append("<p class='muted'>Отметь чат целиком или отдельные темы (кнопка «Темы» у групп-форумов) — "
-                         "у каждой темы свой дайджест. Новые отмеченные встают в очередь на первую сводку: по одному дню, "
-                         "от старого к вчерашнему. ↺ — пересчитать первую сводку заново (старые сообщения в канале "
+                         "у каждой темы свой дайджест. Ежедневная сводка за вчера приходит по всем отмеченным сразу; "
+                         "кроме того, новые отмеченные встают в очередь на первую сводку: по одному дню, "
+                         "от старого к вчерашнему (дни, уже присланные ежедневной сводкой, пропускаются). ↺ — пересчитать первую сводку заново (старые сообщения в канале "
                          "удали сам). «Помечать прочитанным» — только после успешной публикации и только до последнего "
                          "сообщения дня; упоминания (@) не снимаются.</p>")
         else:
@@ -214,11 +215,17 @@ async def index():
                  "<form style='display:inline' method='post' action='run/daily'><button>Сводка за вчера сейчас</button></form>"
                  "<form style='display:inline' method='post' action='run/bench'><button class='gray'>Тест скорости модели</button></form>"
                  "<form style='display:inline' method='post' action='run/cancel'><button class='gray'>Остановить</button></form>"
-                 "</div>")
-    picked = [c for c in db.list_sources() if c["selected"]] if tg.authorized else []
+                 + ("<form style='display:inline' method='post' action='run/resume'>"
+                    "<button>Продолжить первую сводку</button></form>" if digest.backfill_paused else "")
+                 + "</div>")
+    if digest.backfill_paused:
+        parts.append("<p class='muted'>Первая сводка на паузе (кнопка «Остановить»): после перезапуска аддона "
+                     "она сама не продолжится. Ежедневная сводка в обычное время приходит всё равно.</p>")
+    picked = list(db.sources_with_messages()) if tg.authorized else []
     if picked:
         yesterday = (datetime.now(settings.tz).date() - timedelta(days=1)).isoformat()
-        options = "".join(f"<option value='{e(c['key'])}'>{e(c['title'])}</option>" for c in picked)
+        options = "".join(f"<option value='{e(c['key'])}'>{e(c['title'])}{'' if c['selected'] else ' (не выбран)'}"
+                          f"</option>" for c in picked)
         parts.append("<form method='post' action='run/day' style='margin-top:8px'>Дайджест за день: "
                      f"<select name='key'>{options}</select> "
                      f"<input type='date' name='day' value='{yesterday}' max='{yesterday}'> "
@@ -324,6 +331,7 @@ async def chats_save(request: Request):
                 newly += 1
         db.execute("UPDATE sources SET selected=?, mark_read=?, backfill_days=? WHERE key=?", (sel, read, days, k))
     if newly:
+        digest.resume_backfill()  # новый чат — первая сводка начинается, даже если раньше была пауза
         busy = digest.lock.locked()
         spawn(digest.run_pending_backfills())
         return back(f"Сохранено. Первая сводка для новых ({newly}) "
@@ -375,8 +383,16 @@ async def run_day(key: str = Form(...), day: str = Form(...)):
 
 @app.post("/run/cancel")
 async def run_cancel():
-    digest.cancel_requested = True
-    return back("Остановка после текущего шага")
+    digest.pause_backfill()
+    return back("Остановка после текущего шага. Первая сводка на паузе до кнопки «Продолжить первую сводку»")
+
+
+@app.post("/run/resume")
+async def run_resume():
+    digest.resume_backfill()
+    busy = digest.lock.locked()
+    spawn(digest.run_pending_backfills())
+    return back("Первая сводка продолжится" + (" после текущей обработки" if busy else ""))
 
 
 if __name__ == "__main__":

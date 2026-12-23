@@ -261,20 +261,34 @@ def chunks(lines: list[str], max_tokens: int, overlap: int = 5) -> list[str]:
     return out
 
 
+STATUSES = ["решено", "в процессе", "открытый вопрос", "не договорились", "не подтверждено", "информация"]
+STATUS_ICON = {"решено": "✅ решено", "в процессе": "⏳ в процессе", "открытый вопрос": "❓ открытый вопрос",
+               "не договорились": "⚖️ не договорились", "не подтверждено": "🤔 не подтверждено",
+               "информация": "ℹ️ информация"}
+CATEGORIES = ["решение", "новость", "проблема", "вопрос", "обсуждение", "флуд"]
+
 MAP_SCHEMA = {
     "type": "object",
     "properties": {
         "topic": {"type": "string"},
+        "status": {"type": "string", "enum": STATUSES},
         "gist": {"type": "string"},
+        "decisions": {"type": "array", "maxItems": 2, "items": {
+            "type": "object",
+            "properties": {"text": {"type": "string"},
+                           "ids": {"type": "array", "items": {"type": "integer"}, "maxItems": 2}},
+            "required": ["text", "ids"]}},
+        "tasks": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
         "facts": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
-        "decisions": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
-        "deadlines": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
-        "links": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+        "links": {"type": "array", "maxItems": 3, "items": {
+            "type": "object",
+            "properties": {"url": {"type": "string"}, "about": {"type": "string"}},
+            "required": ["url", "about"]}},
         "importance": {"type": "integer", "minimum": 1, "maximum": 5},
-        "category": {"type": "string", "enum": ["новость", "решение", "вопрос", "обсуждение", "полезное", "флуд"]},
+        "category": {"type": "string", "enum": CATEGORIES},
         "source_msg_ids": {"type": "array", "items": {"type": "integer"}, "maxItems": 3},
     },
-    "required": ["topic", "gist", "facts", "decisions", "deadlines", "links",
+    "required": ["topic", "status", "gist", "decisions", "tasks", "facts", "links",
                  "importance", "category", "source_msg_ids"],
 }
 
@@ -300,44 +314,69 @@ def tidy_text(text: str) -> str:
 
 
 def merge_parts(parts: list[dict], t: Thread) -> dict:
-    """Склеивает JSON частей одной ветки и проверяет ссылки на сообщения."""
+    """Склеивает JSON частей одной ветки и проверяет ссылки на сообщения и URL."""
     ids, texts = t.ids, " ".join(m.text for m in t.msgs)
-    res = {"topic": "", "gist": "", "facts": [], "decisions": [], "deadlines": [],
+    res = {"topic": "", "status": "", "gist": "", "decisions": [], "tasks": [], "facts": [],
            "links": [], "importance": 1, "category": "флуд", "source_msg_ids": []}
-    order = ["флуд", "обсуждение", "вопрос", "полезное", "новость", "решение"]
     gists = []
     for p in parts:
         res["topic"] = res["topic"] or tidy(p.get("topic", ""))
+        if p.get("status") in STATUSES:
+            res["status"] = p["status"]  # статус на конец дня — берём из последней части
         if p.get("gist"):
             gists.append(tidy(p["gist"]))
-        for k in ("facts", "decisions", "deadlines"):
+        for d in p.get("decisions") or []:
+            if isinstance(d, str):
+                d = {"text": d, "ids": []}
+            text = tidy(d.get("text", "")) if isinstance(d, dict) else ""
+            if text and all(text != x["text"] for x in res["decisions"]):
+                res["decisions"].append({"text": text, "ids": [i for i in d.get("ids") or []
+                                                               if isinstance(i, int) and i in ids]})
+        for k in ("tasks", "facts"):
             for x in p.get(k) or []:
                 x = tidy(x)
                 if x and x not in res[k]:
                     res[k].append(x)
-        for u in p.get("links") or []:
-            u = str(u).strip()
-            if u and u in texts and u not in res["links"]:
-                res["links"].append(u)  # только ссылки, которые реально есть в переписке
+        for ln in p.get("links") or []:
+            if isinstance(ln, str):
+                ln = {"url": ln, "about": ""}
+            u = str(ln.get("url", "")).strip() if isinstance(ln, dict) else ""
+            if u and u in texts and all(u != x["url"] for x in res["links"]):  # только реальные ссылки
+                res["links"].append({"url": u, "about": tidy(ln.get("about", ""))})
         try:
             res["importance"] = max(res["importance"], int(p.get("importance", 1)))
         except (TypeError, ValueError):
             pass
         cat = p.get("category", "флуд")
-        if cat in order and order.index(cat) > order.index(res["category"]):
+        if cat in CATEGORIES and CATEGORIES.index(cat) < CATEGORIES.index(res["category"]):
             res["category"] = cat
         for i in p.get("source_msg_ids") or []:
             if isinstance(i, int) and i in ids and i not in res["source_msg_ids"]:
                 res["source_msg_ids"].append(i)
     res["gist"] = " ".join(g for g in gists[:2] if g) or (res["facts"][0] if res["facts"] else "")
     # пусто или слишком туманно (нет ни подробной сути, ни фактов) — тему не показываем
-    res["empty"] = not res["gist"] or (len(res["gist"]) < 60 and not res["facts"] and not res["decisions"])  # модель не вернула описание (обрыв JSON) — тему не показываем
+    res["empty"] = not res["gist"] or (len(res["gist"]) < 40 and not res["facts"] and not res["decisions"])
     if not res["source_msg_ids"]:
         res["source_msg_ids"] = [t.root.id]
+    res["status"] = res["status"] or "информация"
     res["topic"] = res["topic"] or t.snippet(50)
     if t.mandatory:
         res["importance"] = max(res["importance"], 4)
     return res
+
+
+def _merge_into(j0: dict, j: dict) -> None:
+    j0["gist"] = j0["gist"] if len(j0["gist"]) >= len(j["gist"]) else j["gist"]
+    for f in ("tasks", "facts"):
+        j0[f] += [x for x in j[f] if x not in j0[f]]
+    j0["decisions"] += [d for d in j["decisions"] if all(d["text"] != x["text"] for x in j0["decisions"])]
+    j0["links"] += [x for x in j["links"] if all(x["url"] != y["url"] for y in j0["links"])]
+    j0["importance"] = max(j0["importance"], j["importance"])
+    if CATEGORIES.index(j["category"]) < CATEGORIES.index(j0["category"]):
+        j0["category"] = j["category"]
+    # статус: «решено» у любой части сильнее остальных
+    if j["status"] == "решено" or j0["status"] == "информация":
+        j0["status"] = j["status"]
 
 
 def _overlap(a: set, b: set) -> float:
@@ -356,11 +395,8 @@ def merge_same_topics(mapped: list[tuple[Thread, dict]]) -> list[tuple[Thread, d
             continue
         k = same
         t0, j0 = out[k]
-        j0["gist"] = j0["gist"] if len(j0["gist"]) >= len(j["gist"]) else j["gist"]
-        for f in ("facts", "decisions", "deadlines", "links"):
-            j0[f] += [x for x in j[f] if x not in j0[f]]
+        _merge_into(j0, j)
         t0.msgs = sorted(t0.msgs + t.msgs, key=lambda m: (m.dt, m.id))  # для «подробнее» — вся переписка темы
-        j0["importance"] = max(j0["importance"], j["importance"])
         if t.mandatory and not t0.mandatory:  # обязательная ветка задаёт ссылку и место в списке
             j0["source_msg_ids"] = j["source_msg_ids"] + j0["source_msg_ids"]
             out[k] = (t, j0)
@@ -368,18 +404,14 @@ def merge_same_topics(mapped: list[tuple[Thread, dict]]) -> list[tuple[Thread, d
 
 
 def rank(t: Thread, j: dict) -> tuple:
-    return (-int(t.mandatory), -j["importance"], -t.score)
+    """Порядок тем: адресованное мне → решения → поручения/сроки → новости → проблемы → остальное."""
+    kind = {"решение": 0, "новость": 2, "проблема": 3, "вопрос": 3}.get(j["category"], 4)
+    if j["decisions"] and j["status"] == "решено":
+        kind = 0
+    elif j["tasks"]:
+        kind = min(kind, 1)
+    return (-int(t.mandatory), kind, -j["importance"], -t.score)
 
-
-SELECT_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "keep": {"type": "array", "items": {"type": "integer"}, "maxItems": 15},
-        "same": {"type": "array", "maxItems": 6,
-                 "items": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 4}},
-    },
-    "required": ["keep", "same"],
-}
 
 # мягкий предотбор: модель называет только явный мусор, всё остальное разбирается
 DROP_SCHEMA = {
@@ -395,10 +427,7 @@ DROP_SCHEMA = {
 
 def absorb(t0: Thread, j0: dict, t: Thread, j: dict) -> None:
     """Вливает тему (t, j) в (t0, j0): одна тема из нескольких веток."""
-    j0["gist"] = j0["gist"] if len(j0["gist"]) >= len(j["gist"]) else j["gist"]
-    for f in ("facts", "decisions", "deadlines", "links"):
-        j0[f] += [x for x in j[f] if x not in j0[f]]
-    j0["importance"] = max(j0["importance"], j["importance"])
+    _merge_into(j0, j)
     t0.msgs = sorted(t0.msgs + t.msgs, key=lambda m: (m.dt, m.id))
     t0.mandatory = t0.mandatory or t.mandatory
     t0.score = max(t0.score, t.score)
@@ -439,13 +468,21 @@ def e(x) -> str:
     return html.escape(str(x))
 
 
+def _host(url: str) -> str:
+    m = re.match(r"https?://(?:www\.)?([^/]+)", url)
+    return m.group(1) if m else url
+
+
 def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: list[tuple[Thread, dict]],
-           tldr: list[str], deep: dict[int, str] | None = None, keep: set[int] | None = None) -> str:
+           tldr: list[str], deep: dict[int, str] | None = None, keep: set[int] | None = None,
+           incomplete: str = "") -> str:
     """deep: id(ветки) → ссылка на бота «подробнее по теме» (заголовок темы кликабельный)."""
     deep, keep = deep or {}, keep or set()
     link = lambda i: msg_link(source, i)  # noqa: E731
     lines = [f"📌 <b>{e(source['title'])}</b> · {day:%d.%m} · {raw_count} сообщ. → "
              f"{plural(len(ths), 'ветка', 'ветки', 'веток')}"]
+    if incomplete:
+        lines.append(f"⚠️ <i>Сводка неполная: {e(incomplete)}</i>")
 
     mentions = [m for t in ths for m in t.msgs if m.to_me]
     if mentions:
@@ -463,46 +500,46 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
             title = f"<b>{e(j['topic'])}</b>"
             if id(t) in deep:
                 title = f'<a href="{e(deep[id(t)])}">{title}</a>'
-            lines.append(f"{n}. {title} — {e(j['gist'])}{a(link(j['source_msg_ids'][0]))}")
+            lines.append(f"{n}. {title} · <i>{STATUS_ICON.get(j['status'], j['status'])}</i>")
+            lines.append(f"   {e(j['gist'])}{a(link(j['source_msg_ids'][0]))}")
             for d in j["decisions"][:2]:
-                lines.append(f"   ✅ {e(d)}")
-            for d in j["deadlines"][:2]:
-                lines.append(f"   📅 {e(d)}")
+                lines.append(f"   ✅ {e(d['text'])}{a(link(d['ids'][0]) if d['ids'] else None)}")
             for f in j["facts"][:4]:
                 lines.append(f"   • {e(f)}")
+            for x in j["tasks"][:2]:
+                lines.append(f"   📌 {e(x)}")
             lines.append(f"   <i>{t.size} сообщ., {plural(t.participants, 'участник', 'участника', 'участников')}</i>")
 
-    links = [u for _, j in important for u in j["links"]]
-    files = list({m.media: (m.media, m.id) for t, _ in important for m in reversed(t.msgs)
-                  if m.media and m.media.startswith("файл") and m.media != "файл"}.values())
-    if links or files:
-        lines += ["", "🔗 <b>Полезное</b>"]
-        lines += [f"• {e(u)}" for u in dict.fromkeys(links)][:6]
-        lines += [f"• [{e(f)}]{a(link(i))}" for f, i in files[:4]]
-
-    # одной строкой — только содержательное, что не вошло в «Темы»; шутки и флуд не показываем
+    # одной строкой — всё содержательное, что не вошло в «Темы»; шутки и флуд не показываем
     shown = {id(t) for t, _ in important}
     extra = [(t, j) for t, j in sorted(mapped, key=lambda x: rank(*x)) if id(t) not in shown and useful(t, j, keep)]
     if extra:
         lines += ["", "💬 <b>Также по делу</b>"]
-        for t, j in extra[:10]:
+        for t, j in extra:
             title = e(j["topic"])
             if id(t) in deep:
                 title = f'<a href="{e(deep[id(t)])}">{title}</a>'
             lines.append(f"• {title}{a(link(j['source_msg_ids'][0]))}")
+
+    # «Полезное»: ссылки из тем по делу — с подписью, что за ссылкой
+    seen, useful_links = set(), []
+    for t, j in important + extra:
+        for ln in j["links"]:
+            if ln["url"] not in seen:
+                seen.add(ln["url"])
+                useful_links.append(ln)
+    files = list({m.media: (m.media, m.id) for t, _ in important + extra for m in reversed(t.msgs)
+                  if m.media and m.media.startswith("файл") and m.media != "файл"}.values())
+    if useful_links or files:
+        lines += ["", "🔗 <b>Полезное</b>"]
+        for ln in useful_links[:8]:
+            about = ln["about"] or _host(ln["url"])
+            lines.append(f'• <a href="{e(ln["url"])}">{e(short(about, 90))}</a> <i>({e(_host(ln["url"]))})</i>')
+        lines += [f"• 📎 {e(f)}{a(link(i))}" for f, i in files[:4]]
     return "\n".join(lines)
 
 
 # ---------- 2б. быстрый предотбор до подробного разбора ----------
-
-def is_small(t: Thread, min_msgs: int) -> bool:
-    """Пара реплик или один человек без ссылок — не тема дня (кроме упоминаний и закрепов)."""
-    if t.mandatory:
-        return False
-    if any(URL_RE.search(m.text or "") for m in t.msgs):
-        return False
-    return t.size < min_msgs or t.participants < 2
-
 
 def preview(t: Thread, max_chars: int = 700) -> str:
     """Короткий отрывок ветки для предотбора: начало + самые «отвечаемые» сообщения."""
