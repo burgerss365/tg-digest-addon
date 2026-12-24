@@ -303,6 +303,22 @@ MAP_SCHEMA = {
                  "importance", "category", "source_msg_ids"],
 }
 
+JUDGE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "what": {"type": "string"},
+        "kind": {"type": "string", "enum": ["новость", "опыт", "совет", "спор", "вопрос", "игра", "болтовня"]},
+        "value": {"type": "integer", "minimum": 0, "maximum": 3},
+    },
+    "required": ["what", "kind", "value"],
+}
+
+VERIFY_SCHEMA = {
+    "type": "object",
+    "properties": {"topic": {"type": "string"}, "gist": {"type": "string"}},
+    "required": ["topic", "gist"],
+}
+
 TLDR_SCHEMA = {
     "type": "object",
     "properties": {"bullets": {"type": "array", "items": {"type": "string"}}},
@@ -502,31 +518,29 @@ def _overlap(a: set, b: set) -> float:
 
 
 def same_subject(a: dict, b: dict) -> bool:
-    """Похожи ли темы на самом деле: общие слова в названиях или заметная общая часть описаний."""
-    skip = _stems("обсуждение электромобиль электромобилей автомобиль беларуси проблема вопрос использование")
+    """Одна ли это тема: похожи И названия, И описания. По одним общим словам («зарядных станций») не склеиваем."""
+    skip = _stems("обсуждение электромобиль электромобилей автомобиль автомобилей беларуси беларусь проблема вопрос "
+                  "использование работа система группе telegram участники сообщил отметил зарядка зарядных зарядки станций")
     ta, tb = _stems(a["topic"]) - skip, _stems(b["topic"]) - skip
     ga, gb = ta | (_stems(a["gist"]) - skip), tb | (_stems(b["gist"]) - skip)
-    return _overlap(ta, tb) >= 0.34 or _overlap(ga, gb) >= 0.3
+    return len(ta & tb) >= 1 and _overlap(ta, tb) >= 0.5 and _overlap(ga, gb) >= 0.35
 
 
 def merge_same_topics(mapped: list[tuple[Thread, dict]]) -> list[tuple[Thread, dict]]:
     """Одна тема, разорванная на несколько веток (паузы, длинный день), — одна строка в дайджесте."""
-    out: dict[str, tuple[Thread, dict]] = {}
+    out: list[tuple[Thread, dict]] = []
     for t, j in mapped:
-        k = re.sub(r"[^a-zа-яё0-9]+", " ", j["topic"].lower()).strip()
-        stems = {w[:5] for w in k.split() if len(w) > 2}
-        same = next((k0 for k0 in out if _overlap(stems, {w[:5] for w in k0.split() if len(w) > 2}) >= 0.5), None)
-        if same is None:
-            out[k] = (t, j)
+        k = next((i for i, (_, j0) in enumerate(out) if same_subject(j0, j)), None)
+        if k is None:
+            out.append((t, j))
             continue
-        k = same
         t0, j0 = out[k]
         _merge_into(j0, j)
         t0.msgs = sorted(t0.msgs + t.msgs, key=lambda m: (m.dt, m.id))  # для «подробнее» — вся переписка темы
         if t.mandatory and not t0.mandatory:  # обязательная ветка задаёт ссылку и место в списке
             j0["source_msg_ids"] = j["source_msg_ids"] + j0["source_msg_ids"]
-            out[k] = (t, j0)
-    return list(out.values())
+            t0.mandatory = True
+    return out
 
 
 def rank(t: Thread, j: dict) -> tuple:
