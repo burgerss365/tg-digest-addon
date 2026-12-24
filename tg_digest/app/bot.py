@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 
 from . import db, pipeline as pl
-from .llm import LLM
+from .llm import LLM, TEMP_OVERRIDE
 from .settings import Settings
 
 log = logging.getLogger("tg_digest.bot")
@@ -211,36 +211,59 @@ class Bot:
         return pl.e(answer) + (sources_tail([pl.msg_link(src, i) for i in ids if i in known][:3]) if src else "")
 
     async def day_answer(self, key: str, day: str, question: str) -> str:
-        """Вопрос ответом на сводку: ищем по всем темам этого дня этого чата."""
-        topics = db.day_topics(key, day)
+        """Вопрос ответом на сводку: ищем по всей переписке этого дня, а не только по темам сводки."""
         src = db.get_source(key)
-        if not topics or not src:
+        if not src:
             return await self.search_answer(question)
-        # весь день целиком в модель не влезает, а сжатие теряет детали. Поэтому сначала берём
-        # темы, где встречаются слова вопроса, целиком; остальные — только если останется место
+        d = datetime.fromisoformat(day)
+        start, end = (datetime(x.year, x.month, x.day, tzinfo=self.s.tz).astimezone(timezone.utc).isoformat()
+                      for x in (d, d + timedelta(days=1)))
+        rows = db.messages_between(src["chat_id"], start, end, src["topic_id"])
+        if not rows:
+            return "Сообщения этого дня уже удалены из базы."
+        ths = pl.join_continuations(pl.threads(pl.clean(pl.to_msgs(rows, self.s.tz)), 3), 10)
         words = query_words(question)
         scored = []
-        for t in topics:
-            rows_t = db.messages_by_ids(src["chat_id"], json.loads(t["msg_ids"]))
-            text_t = (t["title"] + " " + t["gist"] + " " + " ".join(r["text"] or "" for r in rows_t)).lower()
-            hits = sum(text_t.count(w) for w in words)
-            scored.append((hits, t, rows_t))
-        scored.sort(key=lambda x: -x[0])
-        budget, picked = max(self.s.chunk_tokens * 2, 4000) * 3, []  # в символах, ≈ токены × 3
-        for hits, t, rows_t in scored:
-            size = sum(len(r["text"] or "") + 40 for r in rows_t)
-            if picked and (budget - size < 0 or (hits == 0 and scored[0][0] > 0)):
-                continue
-            picked.append(rows_t)
+        for t in ths:
+            texts = [(m.text + " " + m.author).lower() for m in t.msgs]
+            whole = " ".join(texts)
+            found = sum(1 for w in words if w in whole)              # сколько разных слов вопроса есть в ветке
+            close = max((sum(1 for w in words if w in x) for x in texts), default=0)  # и в одном сообщении
+            if found:
+                scored.append((found + close, -len(t.msgs), t))
+        if not scored:
+            return "В переписке этого дня ничего похожего не нашёл."
+        scored.sort(key=lambda x: x[:2], reverse=True)
+        budget, picked = 9000, []  # символов: короткий точный отрывок модель читает лучше и быстрее длинного
+        for sc, _, t in scored[:5]:
+            if sc * 2 < scored[0][0]:
+                break
+            lines = [x[:500] for x in pl.thread_lines(t)]
+            size = sum(map(len, lines))
+            if size > budget:  # длинная ветка: сообщения со словами вопроса и их соседи
+                near = {j for i, m in enumerate(t.msgs) if any(w in m.text.lower() for w in words)
+                        for j in range(i - 3, i + 5)}
+                lines = [x for i, x in enumerate(lines) if i in near]
+                size = sum(map(len, lines))
+            if size > budget:
+                if picked:
+                    continue
+                lines = lines[:40]
+                size = sum(map(len, lines))
+            picked.append((t, lines))
             budget -= size
-        rows = sorted((r for rs in picked for r in rs), key=lambda r: r["msg_id"])
-        ids = [r["msg_id"] for r in rows]
-        lines = pl.thread_lines(pl.Thread(pl.to_msgs(rows, self.s.tz))) if rows else []
-        if not lines:
-            return "Сообщения этого дня уже удалены из базы."
-        context = await self.fit(lines, f"Группа «{src['title']}», {day}, темы дня, подходящие к вопросу.")
-        raw, got = split_sources(await self.llm.chat(SYSTEM_QA, f"{context}\n\nВопрос: {question}", 700))
-        known = set(ids)
+        known = {m.id for t, _ in picked for m in t.msgs}
+        picked.sort(key=lambda x: x[0].root.id)
+        context = "\n\n".join(f"Разговор {n}:\n" + "\n".join(ls) for n, (_, ls) in enumerate(picked, 1))
+        token = TEMP_OVERRIDE.set(0.0)
+        try:
+            raw = await self.llm.chat(
+                SYSTEM_QA, f"Группа «{src['title']}», {day}.\n\n{context}\n\nВопрос: {question}\n\n"
+                           "Ответь 1–4 предложениями и только тем, что сказано в сообщениях выше. Общие знания и советы от себя "
+                           "не добавляй. Если вопрос опирается на чью-то шутку или вопрос — так и скажи.", 350)
+        finally:
+            TEMP_OVERRIDE.reset(token)
+        raw, got = split_sources(raw)
         return pl.e(pl.tidy_text(raw)) + sources_tail([pl.msg_link(src, i) for i in got if i in known][:3])
 
     async def search_answer(self, question: str) -> str:

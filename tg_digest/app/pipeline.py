@@ -2,6 +2,7 @@
 import html
 import json
 import math
+import difflib
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -115,7 +116,26 @@ def to_msgs(rows, tz) -> list[Msg]:
     return out
 
 
+def apply_corrections(msgs: list[Msg]) -> None:
+    """Бот группы поправляет названия ответом «*маланка» — исправляем слово в исходном сообщении."""
+    by_id = {m.id: m for m in msgs}
+    for m in msgs:
+        fix = re.fullmatch(r"\*\s*([\w-]{4,30})", (m.text or "").strip())
+        parent = by_id.get(m.reply_to)
+        if not fix or not parent or not parent.text:
+            continue
+        good = fix.group(1)
+        for w in sorted(set(re.findall(r"[\w-]{4,}", parent.text)), key=len, reverse=True):
+            stem = w.lower()[:len(good) - 1]  # окончание («малинкой») сравнению не мешает
+            if stem != good.lower()[:-1] and \
+                    difflib.SequenceMatcher(None, stem, good.lower()[:-1]).ratio() >= 0.8 and abs(len(w) - len(good)) <= 3:
+                tail = w[len(good) - 1:]
+                new = good[:-1] + tail
+                parent.text = re.sub(rf"\b{re.escape(w)}\b", new.capitalize() if w[0].isupper() else new, parent.text)
+
+
 def clean(msgs: list[Msg]) -> list[Msg]:
+    apply_corrections(msgs)
     by_id = {m.id: m for m in msgs}
     out: list[Msg] = []
     seen: dict[str, Msg] = {}
@@ -182,7 +202,7 @@ def threads(msgs: list[Msg], gap_min: int, max_segment: int = 25) -> list[Thread
                   key=lambda t: (t.root.dt, t.root.id))
 
 
-def join_continuations(ths: list[Thread], join_min: int, max_size: int = 40) -> list[Thread]:
+def join_continuations(ths: list[Thread], join_min: int, max_size: int = 28) -> list[Thread]:
     """Те же люди продолжили разговор без reply: присоединяем к их предыдущей ветке.
     Условия строгие: пауза не больше join_min минут, в продолжении минимум двое, и почти все они уже были в той ветке."""
     if join_min <= 0:
