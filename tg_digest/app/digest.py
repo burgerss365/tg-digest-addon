@@ -29,7 +29,7 @@ LAB: contextvars.ContextVar[dict | None] = contextvars.ContextVar("lab", default
 LAB_KEYS = ("map_prompt", "pre_prompt", "select_prompt", "thread_gap_min", "max_segment", "temperature",
             "map_tokens", "skip_pre", "skip_select", "max_topics",
             "judge", "judge_prompt", "judge_min", "only_judge", "verify", "verify_prompt",
-            "brief", "brief_prompt", "only_ids", "join_min", "judge_model")
+            "brief", "brief_prompt", "only_ids", "join_min", "judge_model", "two_notes")
 
 
 # режим «короткие заметки» для настоящих сводок (опция short_notes): те же настройки, что проверены в Лаборатории
@@ -305,7 +305,7 @@ class Digest:
                 body = body[:7000] + "\n…\n" + body[-5000:]
             system = lab_get("brief_prompt", SYSTEM_BRIEF).replace("{title}", src["title"])
             ask = f"Подсказка: {what}\n\nСообщения:\n{body}"
-            two = len(t.msgs) >= 12  # в длинном разговоре бывает два разных полезных факта
+            two = lab_get("two_notes", False) and len(t.msgs) >= 12  # опыт: вторая заметка чаще повторяла первую
             if two:
                 b = await self.llm.chat_json(system + BRIEF_TWO, ask, pl.BRIEF2_SCHEMA, 450)
                 found = [x for x in (b or {}).get("notes") or [] if isinstance(x, dict)][:2] or [{}]
