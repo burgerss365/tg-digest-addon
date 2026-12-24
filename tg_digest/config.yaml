@@ -1,5 +1,5 @@
 name: TG Digest
-version: "0.4.9"
+version: "0.4.10"
 slug: tg_digest
 description: Ежедневные дайджесты Telegram-групп и тем через локальную модель Ollama
 url: "https://github.com/burgerss365/tg-digest-addon"
@@ -27,6 +27,8 @@ options:
   default_backfill_days: "30"
   retention_days: 120
   max_topics: 20
+  short_notes: false
+  judge_model: "qwen3:14b"
   thread_gap_min: 25
   watchlist: "дедлайн, срок, перенос, отмен, важно, внимание, срочно, собрание, встреча, обновлени, прошивк, отзыв, акци, скидк, бесплатно"
 schema:
@@ -44,5 +46,7 @@ schema:
   default_backfill_days: list(1|7|14|30|60)
   retention_days: int(7,3650)
   max_topics: int(3,60)?
+  short_notes: bool?
+  judge_model: str?
   thread_gap_min: int(5,180)?
   watchlist: str?

@@ -367,6 +367,13 @@ BRIEF_SCHEMA = {
 }
 
 
+BRIEF2_SCHEMA = {
+    "type": "object",
+    "properties": {"notes": {"type": "array", "minItems": 1, "maxItems": 2, "items": BRIEF_SCHEMA}},
+    "required": ["notes"],
+}
+
+
 def brief_topic(b: dict, t: Thread, value: int, kind: str | None) -> dict:
     """Короткая тема из ответа модели. Ссылки берём из сообщений кодом — модель их не пишет."""
     links = []
