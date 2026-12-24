@@ -249,7 +249,7 @@ def lab_section() -> str:
            "<button class='gray'>Сохранить настройки</button> <a href='lab/defaults' target='_blank'>инструкции по умолчанию</a></form>",
            "<form method='post' action='lab/check' style='margin-top:8px'>Чек-лист дня: "
            f"<select name='key'>{sopts}</select> <input type='date' name='day' value='{yesterday}' max='{yesterday}'><br>"
-           "<textarea name='items' rows='3' style='width:100%' placeholder='+ ксяоми/xiaomi, malek | марка у Malek&#10;"
+           "<textarea name='items' rows='3' style='width:100%' placeholder='+ маланк, баланс | новое приложение Маланки&#10;"
            "- прицеп | розыгрыш с прицепом'></textarea><button class='gray'>Сохранить чек-лист</button></form>"]
     runs = db.lab_runs(20)
     if runs:

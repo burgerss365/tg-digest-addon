@@ -501,6 +501,14 @@ def _overlap(a: set, b: set) -> float:
     return len(a & b) / min(len(a), len(b)) if a and b else 0.0
 
 
+def same_subject(a: dict, b: dict) -> bool:
+    """Похожи ли темы на самом деле: общие слова в названиях или заметная общая часть описаний."""
+    skip = _stems("обсуждение электромобиль электромобилей автомобиль беларуси проблема вопрос использование")
+    ta, tb = _stems(a["topic"]) - skip, _stems(b["topic"]) - skip
+    ga, gb = ta | (_stems(a["gist"]) - skip), tb | (_stems(b["gist"]) - skip)
+    return _overlap(ta, tb) >= 0.34 or _overlap(ga, gb) >= 0.3
+
+
 def merge_same_topics(mapped: list[tuple[Thread, dict]]) -> list[tuple[Thread, dict]]:
     """Одна тема, разорванная на несколько веток (паузы, длинный день), — одна строка в дайджесте."""
     out: dict[str, tuple[Thread, dict]] = {}
