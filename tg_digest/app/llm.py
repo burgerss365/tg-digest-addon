@@ -138,6 +138,14 @@ class LLM:
                         progress["completed"] = ev.get("completed", 0)
         progress.update(done=True, status="готово" if progress.get("status") == "success" else progress["status"])
 
+    async def unload(self, model: str) -> None:
+        """Сразу освободить память от модели (ошибка не важна: Ollama выгрузит её сама позже)."""
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                await client.post(f"{self.base}/api/generate", json={"model": model, "keep_alive": 0})
+        except Exception as ex:  # noqa: BLE001
+            log.warning("не удалось выгрузить %s: %s", model, ex)
+
     async def raw_chat(self, model: str, system: str, user: str, fmt: dict | None, max_tokens: int) -> dict:
         """Один запрос без обработки ответа — для проверки модели (видно поле thinking и сырой текст)."""
         payload = {"model": model, "stream": False, "think": False, "keep_alive": self.s.keep_alive,

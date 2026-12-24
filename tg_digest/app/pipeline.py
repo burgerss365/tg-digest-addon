@@ -182,6 +182,31 @@ def threads(msgs: list[Msg], gap_min: int, max_segment: int = 25) -> list[Thread
                   key=lambda t: (t.root.dt, t.root.id))
 
 
+def join_continuations(ths: list[Thread], join_min: int, max_size: int = 40) -> list[Thread]:
+    """Те же люди продолжили разговор без reply: присоединяем к их предыдущей ветке.
+    Условия строгие: пауза не больше join_min минут, в продолжении минимум двое, и почти все они уже были в той ветке."""
+    if join_min <= 0:
+        return ths
+    out: list[Thread] = []
+    for t in ths:
+        who = {m.author_id or m.author for m in t.msgs}
+        best = None
+        if len(who) >= 2 and not t.root.reply_to:
+            for p in reversed(out):
+                before = [m.dt for m in p.msgs if m.dt <= t.root.dt]
+                gap = (t.root.dt - max(before)).total_seconds()
+                old = {m.author_id or m.author for m in p.msgs}
+                if gap <= join_min * 60 and len(who & old) >= 2 and len(who & old) / len(who) >= 0.66 \
+                        and len(p.msgs) + len(t.msgs) <= max_size:
+                    if best is None or gap < best[0]:
+                        best = (gap, p)
+        if best:
+            best[1].msgs = sorted(best[1].msgs + t.msgs, key=lambda x: (x.dt, x.id))
+        else:
+            out.append(t)
+    return out
+
+
 # ---------- 3. скоринг ----------
 
 def score(ths: list[Thread], watchlist: list[str]) -> None:
