@@ -122,6 +122,8 @@ def clean(msgs: list[Msg]) -> list[Msg]:
     for m in msgs:
         if m.media in SKIP_MEDIA and not m.text:
             continue
+        if m.author.startswith("🤖"):  # боты чата: пересказы, исправления — не новости
+            continue
         if m.to_me or m.pinned:
             out.append(m)
             continue
@@ -312,6 +314,28 @@ JUDGE_SCHEMA = {
     },
     "required": ["what", "kind", "value"],
 }
+
+BRIEF_SCHEMA = {
+    "type": "object",
+    "properties": {"text": {"type": "string"}, "topic": {"type": "string"}, "id": {"type": "integer"}},
+    "required": ["text", "topic", "id"],
+}
+
+
+def brief_topic(b: dict, t: Thread, value: int, kind: str | None) -> dict:
+    """Короткая тема из ответа модели. Ссылки берём из сообщений кодом — модель их не пишет."""
+    links = []
+    for m in t.msgs:
+        for u in URL_RE.findall(m.text or ""):
+            u = u.rstrip(".,;:!?»")
+            if all(u != x["url"] for x in links):
+                links.append({"url": u, "about": ""})
+    i = b.get("id")
+    text = strip_jokes(tidy(b.get("text") or ""))
+    return {"topic": tidy(b.get("topic") or "") or t.snippet(50), "status": "информация", "gist": text,
+            "decisions": [], "tasks": [], "facts": [], "links": links[:3], "importance": 2 + value,
+            "category": "обсуждение", "source_msg_ids": [i if i in t.ids else t.root.id],
+            "value": value, "kind": kind, "empty": len(text) < 15}
 
 VERIFY_SCHEMA = {
     "type": "object",
@@ -506,6 +530,8 @@ def _merge_into(j0: dict, j: dict) -> None:
     j0["decisions"] += [d for d in j["decisions"] if all(d["text"] != x["text"] for x in j0["decisions"])]
     j0["links"] += [x for x in j["links"] if all(x["url"] != y["url"] for y in j0["links"])]
     j0["importance"] = max(j0["importance"], j["importance"])
+    if "value" in j0 and "value" in j:
+        j0["value"] = max(j0["value"], j["value"])
     if CATEGORIES.index(j["category"]) < CATEGORIES.index(j0["category"]):
         j0["category"] = j["category"]
     # статус: «решено» у любой части сильнее остальных
@@ -545,6 +571,9 @@ def merge_same_topics(mapped: list[tuple[Thread, dict]]) -> list[tuple[Thread, d
 
 def rank(t: Thread, j: dict) -> tuple:
     """Порядок тем: адресованное мне → решения → поручения/сроки → новости → проблемы → остальное."""
+    if "value" in j:  # оценка по исходным сообщениям: важное выше, затем новости, советы, опыт, споры
+        order = {"новость": 0, "совет": 1, "опыт": 2, "спор": 3}.get(j.get("kind"), 4)
+        return (-int(t.mandatory), -j["value"], order, -t.score)
     kind = {"решение": 0, "новость": 2, "проблема": 3, "вопрос": 3}.get(j["category"], 4)
     if j["decisions"] and j["status"] == "решено":
         kind = 0
@@ -688,7 +717,7 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
         lines += [f"• {e(m.author)}: «{e(short(m.text or '[' + (m.media or '') + ']', 160))}»{a(link(m.id))}"
                   for m in mentions[:10]]
 
-    important = pick_topics(mapped, keep)
+    important = pick_topics(mapped, keep, 12 if any("value" in j for _, j in mapped) else 8)
     buttons: list[tuple[str, int]] = []
     if not mentions and not important:
         lines += ["", "😴 Спокойный день: ничего важного по делу."]

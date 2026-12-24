@@ -178,6 +178,8 @@ class Telegram:
                 continue
             sender = m.sender
             name = utils.get_display_name(sender) if sender else ""
+            if getattr(sender, "bot", False):
+                name = f"🤖 {name}"  # пометка: сообщения ботов в сводку не идут
             if not name and m.post_author:
                 name = m.post_author
             reactions = sum(r.count for r in m.reactions.results) if m.reactions and m.reactions.results else 0
