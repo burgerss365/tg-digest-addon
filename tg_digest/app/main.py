@@ -540,7 +540,16 @@ async def index():
                      f"<select name='key'>{options}</select> "
                      f"<input type='date' name='day' value='{yesterday}' max='{yesterday}'> "
                      f"модель <select name='model'>{mopts}</select> "
-                     "<button class='gray'>Сделать и отправить</button></form>")
+                     "<button class='gray'>Сделать и отправить</button></form>"
+                     "<form method='post' action='run/days' style='margin-top:8px'>Несколько дней по очереди: "
+                     f"<select name='key'>{options}</select> "
+                     f"с <input type='date' name='first' value='{yesterday}' max='{yesterday}'> "
+                     f"по <input type='date' name='last' value='{yesterday}' max='{yesterday}'> "
+                     "<button class='gray'>Поставить в очередь</button></form>")
+    waiting = digest.queue()
+    if waiting:
+        parts.append(f"<p>В очереди дней: {len(waiting)} — " + ", ".join(
+            f"{date.fromisoformat(x[1]):%d.%m}" for x in waiting) + "</p>")
     if ui_state["bench"]:
         b = ui_state["bench"]
         parts.append(f"<div class='card'>Тест {e(settings.model)}: чтение {b.get('prompt_tps')} ток/с, "
@@ -734,6 +743,22 @@ async def run_day(key: str = Form(...), day: str = Form(...), model: str = Form(
     spawn(digest.run_day(key, d, model))
     return back(f"Дайджест за {d:%d.%m.%Y} запущен{' моделью ' + model if model else ''} — "
                 "обнови страницу через несколько минут")
+
+
+@app.post("/run/days")
+async def run_days(key: str = Form(...), first: str = Form(...), last: str = Form(...)):
+    try:
+        a, b = date.fromisoformat(first), date.fromisoformat(last)
+    except ValueError:
+        return back("Неверная дата")
+    if not db.get_source(key):
+        return back("Чат не найден")
+    if b < a or (b - a).days > 60 or b >= datetime.now(settings.tz).date():
+        return back("Проверь даты: по порядку, не больше 61 дня и не позже вчерашнего")
+    n = digest.queue_days(key, a, b)
+    digest.resume_backfill()
+    spawn(digest.run_pending_backfills())
+    return back(f"В очередь добавлено дней: {n}. Всё считает сам аддон, страницу можно закрыть")
 
 
 @app.post("/run/cancel")

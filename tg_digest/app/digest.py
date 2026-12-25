@@ -787,10 +787,62 @@ class Digest:
     def resume_backfill(self) -> None:
         db.kv_del("backfill_paused")
 
+    # ---------- очередь дней: хранится в базе, переживает перезапуск ----------
+
+    @staticmethod
+    def queue() -> list[list]:
+        try:
+            return json.loads(db.kv_get("day_queue", "[]") or "[]")
+        except ValueError:
+            return []
+
+    def queue_days(self, key: str, first: date, last: date) -> int:
+        """Добавить дни в очередь (без повторов). → сколько добавлено."""
+        q = self.queue()
+        have = {(x[0], x[1]) for x in q}
+        new = [[key, d.isoformat(), 0] for d in (first + timedelta(days=i) for i in range((last - first).days + 1))
+               if (key, d.isoformat()) not in have]
+        db.kv_set("day_queue", json.dumps(q + new))
+        return len(new)
+
+    async def run_queue(self) -> None:
+        """По одному дню: день убирается из очереди только после отправки, поэтому перезапуск ничего не теряет."""
+        while not self.backfill_paused and self.queue():
+            async with self.lock:
+                q = self.queue()  # пока ждали, очередь мог разобрать другой запуск
+                if self.backfill_paused or not q:
+                    return
+                self.cancel_requested = False
+                key, iso, tries = q[0]
+                src, day = db.get_source(key), date.fromisoformat(iso)
+                self._fetched = {}
+                try:
+                    if src and not await self._publish(src, day, "пересчёт"):
+                        self.event(f"«{src['title']}» {day:%d.%m}: сообщений нет")
+                    rest = self.queue()[1:]
+                except asyncio.CancelledError:
+                    self.event(f"Очередь дней остановлена на {day:%d.%m}")
+                    raise_it = asyncio.current_task() and asyncio.current_task().cancelling()
+                    if raise_it:
+                        raise  # аддон выключается: день остаётся в очереди
+                    return
+                except Exception as ex:  # noqa: BLE001 — одна повторная попытка в конце очереди
+                    self.event(f"«{src['title']}» {day:%d.%m}: ошибка: {ex}")
+                    log.exception("queue day failed")
+                    rest = self.queue()[1:] + ([[key, iso, tries + 1]] if tries < 1 else [])
+                finally:
+                    self.status = "ожидание"
+                db.kv_set("day_queue", json.dumps(rest))
+                if not rest:
+                    self.event("Очередь дней готова")
+
     async def run_pending_backfills(self) -> None:
         if self.backfill_paused:
             return
         self.cancel_requested = False
+        await self.run_queue()  # дни, заказанные вручную, — раньше истории
+        if self.backfill_paused:
+            return
         for src in db.selected_sources():
             if self.cancel_requested:
                 break
