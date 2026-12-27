@@ -25,6 +25,7 @@ class Settings:
     retention_days: int = 120
     max_topics: int = 20
     short_notes: bool = False
+    quotes: bool = False
     judge_model: str = "qwen3:14b"
     thread_gap_min: int = 25
     watchlist: str = ("дедлайн, срок, перенос, отмен, важно, внимание, срочно, собрание, встреча, "

@@ -389,6 +389,38 @@ def brief_topic(b: dict, t: Thread, value: int, kind: str | None) -> dict:
             "category": "обсуждение", "source_msg_ids": [i if i in t.ids else t.root.id],
             "value": value, "kind": kind, "empty": len(text) < 15}
 
+QUOTE_SCHEMA = {
+    "type": "object",
+    "properties": {"ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 5},
+                   "topic": {"type": "string"}},
+    "required": ["ids", "topic"],
+}
+
+
+def quote_topic(b: dict, t: Thread, value: int, kind: str | None) -> dict:
+    """Тема словами самих людей: модель только выбирает номера сообщений, текст берётся из переписки без изменений."""
+    def body(m: Msg, n: int = 350) -> str:
+        return short(re.sub(r"\s+", " ", URL_RE.sub("", m.text or "")).strip(), n)
+
+    by_id = {m.id: m for m in t.msgs}
+    ids = [i for i in dict.fromkeys(b.get("ids") or []) if i in by_id and len(body(by_id[i])) >= 12][:5]
+    if not ids:  # модель ошиблась номером — самое содержательное сообщение ветки
+        ids = [max(t.msgs, key=lambda m: min(len(body(m)), 230) + 40 * (m.replies + m.reactions)).id]
+    picked = sorted((by_id[i] for i in ids), key=lambda m: (m.dt, m.id))
+    quotes = []
+    for m in picked:
+        if not body(m):
+            continue
+        parent = by_id.get(m.reply_to)  # на что ответили, если этого сообщения нет среди выбранных
+        ctx = f"{parent.author}: {body(parent, 110)}" if parent and parent.id not in ids and body(parent) else ""
+        quotes.append((m.author, body(m), ctx))
+    j = brief_topic({"topic": b.get("topic"), "id": ids[0], "text": ""}, t, value, kind)
+    j["quotes"] = quotes
+    j["gist"] = " ".join(f"{who}: «{q}»" for who, q, _ in quotes)
+    j["empty"] = not quotes
+    return j
+
+
 VERIFY_SCHEMA = {
     "type": "object",
     "properties": {"topic": {"type": "string"}, "gist": {"type": "string"}},
@@ -613,7 +645,10 @@ def merge_same_topics(mapped: list[tuple[Thread, dict]]) -> list[tuple[Thread, d
             out.append((t, j))
             continue
         t0, j0 = out[k]
+        both = (j0.get("quotes") or []) + (j.get("quotes") or [])
         _merge_into(j0, j)
+        if both:
+            j0["quotes"] = both[:6]
         t0.msgs = sorted(t0.msgs + t.msgs, key=lambda m: (m.dt, m.id))  # для «подробнее» — вся переписка темы
         if t.mandatory and not t0.mandatory:  # обязательная ветка задаёт ссылку и место в списке
             j0["source_msg_ids"] = j["source_msg_ids"] + j0["source_msg_ids"]
@@ -782,7 +817,15 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
                 buttons.append((f"🔍 {n} · {short(j['topic'], 45)}", deep[id(t)]))
             status = "" if j["status"] == "информация" else f" · <i>{STATUS_ICON.get(j['status'], j['status'])}</i>"
             lines.append(f"{n}. {title}{status}")
-            lines.append(f"   {e(j['gist'])}{a(link(j['source_msg_ids'][0]))}")
+            start = a(link(t.msgs[0].id))  # стрелка ведёт на начало разговора, читать дальше — вниз
+            if j.get("quotes"):
+                lines[-1] += start
+                for who, q, ctx in j["quotes"][:6]:
+                    if ctx:
+                        lines.append(f"   ↪️ <i>{e(ctx)}</i>")
+                    lines.append(f"   <b>{e(who)}:</b> {e(q)}")
+            else:
+                lines.append(f"   {e(j['gist'])}{start}")
             g_stems = _stems(j["gist"])
             for d in j["decisions"][:2]:
                 ds = _stems(d["text"])
@@ -801,7 +844,7 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
         for n, (t, j) in enumerate(extra, len(important) + 1):
             if id(t) in deep:
                 buttons.append((f"🔍 {n} · {short(j['topic'], 45)}", deep[id(t)]))
-            lines.append(f"{n}. {e(j['topic'])}{a(link(j['source_msg_ids'][0]))}")
+            lines.append(f"{n}. {e(j['topic'])}{a(link(t.msgs[0].id))}")
 
     # «Полезное»: ссылки из тем по делу — с подписью, что за ссылкой
     seen, labels, useful_links = set(), set(), []
