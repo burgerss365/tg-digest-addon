@@ -391,7 +391,7 @@ def brief_topic(b: dict, t: Thread, value: int, kind: str | None) -> dict:
 
 QUOTE_SCHEMA = {
     "type": "object",
-    "properties": {"ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 5},
+    "properties": {"ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 7},
                    "topic": {"type": "string"}},
     "required": ["ids", "topic"],
 }
@@ -399,11 +399,11 @@ QUOTE_SCHEMA = {
 
 def quote_topic(b: dict, t: Thread, value: int, kind: str | None) -> dict:
     """Тема словами самих людей: модель только выбирает номера сообщений, текст берётся из переписки без изменений."""
-    def body(m: Msg, n: int = 350) -> str:
+    def body(m: Msg, n: int = 600) -> str:
         return short(re.sub(r"\s+", " ", URL_RE.sub("", m.text or "")).strip(), n)
 
     by_id = {m.id: m for m in t.msgs}
-    ids = [i for i in dict.fromkeys(b.get("ids") or []) if i in by_id and len(body(by_id[i])) >= 12][:5]
+    ids = [i for i in dict.fromkeys(b.get("ids") or []) if i in by_id and len(body(by_id[i])) >= 12][:7]
     if not ids:  # модель ошиблась номером — самое содержательное сообщение ветки
         ids = [max(t.msgs, key=lambda m: min(len(body(m)), 230) + 40 * (m.replies + m.reactions)).id]
     picked = sorted((by_id[i] for i in ids), key=lambda m: (m.dt, m.id))
@@ -648,7 +648,7 @@ def merge_same_topics(mapped: list[tuple[Thread, dict]]) -> list[tuple[Thread, d
         both = (j0.get("quotes") or []) + (j.get("quotes") or [])
         _merge_into(j0, j)
         if both:
-            j0["quotes"] = both[:6]
+            j0["quotes"] = both[:8]
         t0.msgs = sorted(t0.msgs + t.msgs, key=lambda m: (m.dt, m.id))  # для «подробнее» — вся переписка темы
         if t.mandatory and not t0.mandatory:  # обязательная ветка задаёт ссылку и место в списке
             j0["source_msg_ids"] = j["source_msg_ids"] + j0["source_msg_ids"]
@@ -820,7 +820,7 @@ def render(source, day: datetime, raw_count: int, ths: list[Thread], mapped: lis
             start = a(link(t.msgs[0].id))  # стрелка ведёт на начало разговора, читать дальше — вниз
             if j.get("quotes"):
                 lines[-1] += start
-                for who, q, ctx in j["quotes"][:6]:
+                for who, q, ctx in j["quotes"][:8]:
                     if ctx:
                         lines.append(f"   ↪️ <i>{e(ctx)}</i>")
                     lines.append(f"   <b>{e(who)}:</b> {e(q)}")
